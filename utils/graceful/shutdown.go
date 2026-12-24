@@ -7,11 +7,14 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
 )
 
+// CloseFunc releases a resource and should stop when its context is canceled.
+// It must not wait for the shutdown that is running it.
 type CloseFunc func(context.Context) error
 
 type closeResource struct {
@@ -19,180 +22,153 @@ type closeResource struct {
 	fn   CloseFunc
 }
 
-type config struct {
-	timeout time.Duration
-	signals []os.Signal
+type manager struct {
+	mu           sync.Mutex
+	cfg          config
+	resources    []closeResource
+	signals      chan os.Signal
+	shuttingDown bool
+	done         chan struct{}
+	err          error // Read after done is closed.
 }
 
-type Option func(*config)
+var defaultManager = newManager()
 
-var (
-	mu sync.Mutex
-
-	cfg = config{
-		timeout: 30 * time.Second,
-		signals: []os.Signal{
-			syscall.SIGINT,
-			syscall.SIGTERM,
+func newManager() *manager {
+	return &manager{
+		cfg: config{
+			timeout: 30 * time.Second,
+			signals: []os.Signal{syscall.SIGINT, syscall.SIGTERM},
 		},
+		done: make(chan struct{}),
+	}
+}
+
+// RegisterCloseResource registers cleanup in reverse registration order and
+// starts the signal listener on the first registration.
+func RegisterCloseResource(name string, fn CloseFunc) error {
+	return defaultManager.register(name, fn)
+}
+
+func (m *manager) register(name string, fn CloseFunc) error {
+	if fn == nil {
+		return fmt.Errorf("graceful: resource %q has no close function", name)
 	}
 
-	resources []closeResource
+	m.mu.Lock()
+	defer m.mu.Unlock()
 
-	listenerOnce sync.Once
-	shutdownOnce sync.Once
-
-	started bool
-)
-
-func Configure(options ...Option) error {
-	mu.Lock()
-	defer mu.Unlock()
-
-	if started {
-		return errors.New("graceful: already started")
+	if m.shuttingDown {
+		return errors.New("graceful: shutdown already started")
 	}
-
-	for _, option := range options {
-		option(&cfg)
+	m.resources = append(m.resources, closeResource{name: name, fn: fn})
+	if m.signals == nil {
+		m.signals = make(chan os.Signal, 1)
+		signal.Notify(m.signals, m.cfg.signals...)
+		go m.listen(m.signals)
 	}
-
 	return nil
 }
 
-func WithTimeout(timeout time.Duration) Option {
-	return func(cfg *config) {
-		cfg.timeout = timeout
-	}
-}
-
-func WithSignals(signals ...os.Signal) Option {
-	return func(cfg *config) {
-		cfg.signals = append([]os.Signal(nil), signals...)
-	}
-}
-
-func RegisterCloseResource(
-	name string,
-	fn CloseFunc,
-) {
-	mu.Lock()
-
-	resources = append(resources, closeResource{
-		name: name,
-		fn:   fn,
-	})
-
-	mu.Unlock()
-
-	startListener()
-}
-
-func startListener() {
-	listenerOnce.Do(func() {
-		mu.Lock()
-
-		started = true
-
-		timeout := cfg.timeout
-		signals := append([]os.Signal(nil), cfg.signals...)
-
-		mu.Unlock()
-
-		ctx, stop := signal.NotifyContext(
-			context.Background(),
-			signals...,
-		)
-
-		go func() {
-			defer stop()
-
-			<-ctx.Done()
-
-			slog.Info(
-				"Received OS signal, starting graceful shutdown",
-			)
-
-			shutdown(timeout)
-		}()
-	})
-}
-
-func shutdown(timeout time.Duration) {
-	shutdownOnce.Do(func() {
-		ctx, cancel := context.WithTimeout(
-			context.Background(),
-			timeout,
-		)
-		defer cancel()
-
-		if err := closeAll(ctx); err != nil {
-			slog.Error(
-				"Graceful shutdown completed with errors",
-				"error", err,
-			)
-			return
+func (m *manager) listen(signals <-chan os.Signal) {
+	select {
+	case sig := <-signals:
+		if err := m.shutdown(); err != nil {
+			slog.Error("Graceful shutdown completed with errors", "signal", sig, "error", err)
+		} else {
+			slog.Info("Graceful shutdown completed", "signal", sig)
 		}
-
-		slog.Info(
-			"Graceful shutdown completed successfully",
-		)
-	})
+	case <-m.done:
+	}
 }
 
-func closeAll(ctx context.Context) error {
-	mu.Lock()
-	items := append([]closeResource(nil), resources...)
-	mu.Unlock()
+func (m *manager) shutdown() error {
+	m.mu.Lock()
+	if m.shuttingDown {
+		m.mu.Unlock()
+		return m.wait()
+	}
+	m.shuttingDown = true
+	items := m.resources
+	m.resources = nil
+	timeout := m.cfg.timeout
+	signals := m.signals
+	m.mu.Unlock()
 
+	if signals != nil {
+		// Stop intercepting signals before waiting for cleanup.
+		signal.Stop(signals)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	m.err = closeAll(ctx, items)
+	close(m.done)
+	return m.err
+}
+
+func closeAll(ctx context.Context, items []closeResource) error {
 	var errs []error
-
-	for i := len(items) - 1; i >= 0; i-- {
-		resource := items[i]
-
-		slog.Info(
-			"Closing resource",
-			"resource", resource.name,
-		)
-
-		if err := resource.fn(ctx); err != nil {
-			errs = append(
-				errs,
-				fmt.Errorf("%s: %w", resource.name, err),
-			)
-
-			slog.Error(
-				"Failed to close resource",
-				"resource", resource.name,
-				"error", err,
-			)
-
-			continue
+	for i, item := range slices.Backward(items) {
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, fmt.Errorf("graceful: %d resource(s) not closed: %w", i+1, err))
+			break
 		}
 
-		slog.Info(
-			"Resource closed successfully",
-			"resource", resource.name,
-		)
+		resource := item
+		result := make(chan error, 1)
+		go func() {
+			result <- closeOne(ctx, resource)
+		}()
+		select {
+		case err := <-result:
+			if err != nil {
+				errs = append(errs, fmt.Errorf("%s: %w", resource.name, err))
+			}
+		case <-ctx.Done():
+			errs = append(errs, fmt.Errorf("%s: %w (%d remaining resource(s) skipped)", resource.name, ctx.Err(), i))
+			return errors.Join(errs...)
+		}
 	}
-
 	return errors.Join(errs...)
 }
 
-func TriggerShutdown() {
-	mu.Lock()
-	timeout := cfg.timeout
-	mu.Unlock()
-
-	shutdown(timeout)
+func closeOne(ctx context.Context, resource closeResource) (err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			err = fmt.Errorf("close panicked: %v", p)
+		}
+	}()
+	return resource.fn(ctx)
 }
 
+// Done is closed when shutdown finishes or reaches its deadline.
+func Done() <-chan struct{} {
+	return defaultManager.done
+}
+
+// Wait waits for shutdown and returns its result.
+func Wait() error {
+	return defaultManager.wait()
+}
+
+func (m *manager) wait() error {
+	<-m.done
+	return m.err
+}
+
+// TriggerShutdown starts shutdown and returns its result. Concurrent callers
+// receive the same result. If a callback outlives the deadline, shutdown stops
+// waiting for it and skips the remaining callbacks.
+func TriggerShutdown() error {
+	return defaultManager.shutdown()
+}
+
+// TriggerShutdownAndExit exits with status 1 if shutdown fails, or 0 otherwise.
 func TriggerShutdownAndExit() {
-	mu.Lock()
-	timeout := cfg.timeout
-	mu.Unlock()
-
-	shutdown(timeout)
-
+	if err := TriggerShutdown(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 	os.Exit(0)
 }
