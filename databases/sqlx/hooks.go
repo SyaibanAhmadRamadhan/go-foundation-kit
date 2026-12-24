@@ -100,8 +100,7 @@ func (h *DebugHook) Before(ctx context.Context, info *HookInfo) context.Context 
 }
 
 func (h *DebugHook) After(ctx context.Context, info *HookInfo) {
-	logger := observability.LocalLogger()
-	event := logger.Info().Ctx(ctx).
+	event := observability.LogEvent(ctx, zerolog.InfoLevel).
 		Str("op", string(info.Op)).
 		Bool("in_tx", info.InTx).
 		Bool("prepared", info.Prepared).

@@ -7,8 +7,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/SyaibanAhmadRamadhan/go-foundation-kit/internal/locallog"
 	"github.com/knadh/koanf/v2"
+	"github.com/rs/zerolog/log"
 )
 
 // Loader is the main config loader.
@@ -58,14 +58,13 @@ func New[T any](opts ...Option) (*Loader[T], error) {
 }
 
 func (l *Loader[T]) loadOnce() error {
-	logger := locallog.New()
 	var errs error
 	for _, p := range l.opt.providers {
 		if err := l.k.Load(p, p.Parser()); err != nil {
 			errs = errors.Join(errs, fmt.Errorf("confy: loading provider %s: %w", p.Name(), err))
 		} else {
 			// Successfully loaded provider
-			logger.Info().Str("provider_name", p.Name()).Msg("load config successfully")
+			log.Info().Str("provider_name", p.Name()).Msg("load config successfully")
 		}
 	}
 
@@ -106,7 +105,6 @@ func (l *Loader[T]) startIntervalRefresh() {
 	}
 
 	go func() {
-		logger := locallog.New()
 		ticker := time.NewTicker(l.opt.refreshInterval)
 		defer ticker.Stop()
 
@@ -114,10 +112,10 @@ func (l *Loader[T]) startIntervalRefresh() {
 			select {
 			case <-ticker.C:
 				if err := l.loadOnce(); err != nil {
-					logger.Error().Err(err).Msg("confy: interval refresh: load config")
+					log.Error().Err(err).Msg("confy: interval refresh: load config")
 					continue
 				}
-				logger.Info().Msg("confy: interval refresh: config reloaded successfully")
+				log.Info().Msg("confy: interval refresh: config reloaded successfully")
 
 				if l.opt.onRefresh != nil {
 					l.opt.onRefresh(l.k.Raw())
@@ -125,7 +123,7 @@ func (l *Loader[T]) startIntervalRefresh() {
 
 				Notify()
 			case <-l.ctx.Done():
-				logger.Info().Msg("confy: interval refresh: stopped")
+				log.Info().Msg("confy: interval refresh: stopped")
 				return
 			}
 		}

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"os"
 	"strconv"
 	"testing"
 	"time"
@@ -67,6 +66,7 @@ func TestKafkaHookConfigDefaults(t *testing.T) {
 func TestKafkaHookBatchesAndDrainsOnClose(t *testing.T) {
 	const line = `{"level":"info","trace_id":"trace"}`
 	const batchSize = 3
+	var fallback bytes.Buffer
 	delivered := make(chan []kafka.Message, batchSize+1)
 	hook, err := NewKafkaHook(KafkaHookConfig{
 		Writer: &kafka.Writer{
@@ -88,6 +88,7 @@ func TestKafkaHookBatchesAndDrainsOnClose(t *testing.T) {
 		ServiceName:      "service",
 		ServiceVersion:   "1",
 		OnlySink:         true,
+		FallbackWriter:   &fallback,
 		BatchSize:        batchSize,
 		QueueCapacity:    batchSize + 1,
 		FlushInterval:    time.Hour,
@@ -129,8 +130,11 @@ func TestKafkaHookBatchesAndDrainsOnClose(t *testing.T) {
 	if headers["job"] != "test/service" || headers["version"] != "1" || headers["trace_id"] != "trace" {
 		t.Errorf("unexpected Kafka headers: %v", headers)
 	}
-	if _, err := hook.Write([]byte(line)); !errors.Is(err, os.ErrClosed) {
-		t.Errorf("write after close returned %v, want os.ErrClosed", err)
+	if _, err := hook.Write([]byte(line)); err != nil {
+		t.Fatalf("write after close: %v", err)
+	}
+	if got := fallback.String(); got != line+"\n" {
+		t.Errorf("fallback after close = %q, want %q", got, line+"\n")
 	}
 }
 

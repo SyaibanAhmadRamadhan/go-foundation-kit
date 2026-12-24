@@ -6,7 +6,6 @@ import (
 	"os"
 	"strings"
 
-	"github.com/SyaibanAhmadRamadhan/go-foundation-kit/internal/locallog"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 	"go.opentelemetry.io/otel/trace"
@@ -24,14 +23,7 @@ type LogConfig struct {
 // NewLog configures zerolog. With no sink or explicit stdout output, logs go to stderr.
 func NewLog(cfg LogConfig) {
 	buildZerolog(cfg)
-	local := LocalLogger()
-	local.Info().Str("env", cfg.Env).Str("service_name", cfg.ServiceName).
-		Str("log_level", cfg.Level).Msg("logging initialized")
-}
-
-// LocalLogger writes directly to stderr for startup, shutdown, and sink diagnostics.
-func LocalLogger() zerolog.Logger {
-	return locallog.New()
+	log.Info().Str("log_level", cfg.Level).Msg("logging initialized")
 }
 
 func buildZerolog(cfg LogConfig) {

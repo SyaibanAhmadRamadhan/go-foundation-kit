@@ -14,7 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/SyaibanAhmadRamadhan/go-foundation-kit/internal/locallog"
+	"github.com/rs/zerolog/log"
 )
 
 // LokiPayload represents the payload structure required by Loki's push API.
@@ -100,28 +100,31 @@ func NewLokiHook(ctx context.Context, cfg LokiHookConfig) (*lokiHook, func()) {
 	// Start background sender
 	go hook.run(ctx, slices.Clone(cfg.StreamLabel), cfg.FlushInterval, cfg.BatchSize)
 
+	var closeOnce sync.Once
 	return hook, func() {
-		local := locallog.New()
-		local.Info().Str("env", hook.env).Str("service_name", hook.serviceName).
-			Str("service_namespace", hook.serviceNamespace).Msg("shutting down Loki hook")
-		hook.mu.Lock()
-		if !hook.closed {
+		closeOnce.Do(func() {
+			log.Info().Str("service_namespace", hook.serviceNamespace).Msg("shutting down Loki hook")
+			hook.mu.Lock()
 			hook.closed = true
 			close(hook.lines)
-		}
-		hook.mu.Unlock()
+			hook.mu.Unlock()
+		})
 		<-hook.done
 	}
 }
 
-// Write queues a log message for the batch sender and optionally prints it to stdout.
+// Write queues a log message for the batch sender and optionally prints it to
+// stdout. If the queue is full or closed, it writes to the fallback instead.
 func (w *lokiHook) Write(data []byte) (n int, err error) {
 	line := string(bytes.TrimSuffix(data, []byte("\n")))
 
 	w.mu.RLock()
 	if w.closed {
 		w.mu.RUnlock()
-		return 0, os.ErrClosed
+		if err := w.fallback.writeLine(line); err != nil {
+			return 0, err
+		}
+		return len(data), nil
 	}
 
 	queued := false

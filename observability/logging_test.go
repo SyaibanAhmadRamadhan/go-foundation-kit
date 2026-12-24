@@ -25,21 +25,18 @@ func TestNewLogUsesStderrWithoutSink(t *testing.T) {
 	var remote bytes.Buffer
 	NewLog(LogConfig{ZerologHook: &remote})
 	log.Info().Msg("remote event")
-	local := LocalLogger()
-	local.Info().Msg("local lifecycle event")
 	NewLog(LogConfig{})
 	log.Info().Msg("no sink event")
 
 	if got := remote.String(); !strings.Contains(got, "remote event") ||
-		strings.Contains(got, "lifecycle") || strings.Contains(got, "no sink") ||
-		strings.Contains(got, "logging initialized") {
+		strings.Contains(got, "no sink") || !strings.Contains(got, "logging initialized") {
 		t.Errorf("unexpected remote output: %s", got)
 	}
 	output, err := os.ReadFile(stderr.Name())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := string(output); !strings.Contains(got, "local lifecycle event") ||
+	if got := string(output); !strings.Contains(got, "logging initialized") ||
 		!strings.Contains(got, "no sink event") || strings.Contains(got, "remote event") {
 		t.Errorf("unexpected stderr output: %s", got)
 	}

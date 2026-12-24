@@ -31,6 +31,13 @@ func TestLokiHookFallsBackWhenPushFails(t *testing.T) {
 	if got := fallback.String(); got != line {
 		t.Errorf("fallback = %q, want %q", got, line)
 	}
+	afterClose := `{"message":"shutdown completed"}` + "\n"
+	if _, err := hook.Write([]byte(afterClose)); err != nil {
+		t.Fatal(err)
+	}
+	if got := fallback.String(); got != line+afterClose {
+		t.Errorf("fallback after close = %q, want %q", got, line+afterClose)
+	}
 }
 
 func TestLokiHookFallsBackWhenQueueFull(t *testing.T) {

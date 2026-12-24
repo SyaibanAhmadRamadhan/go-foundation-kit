@@ -92,18 +92,21 @@ func NewKafkaHook(cfg KafkaHookConfig) (*KafkaHook, error) {
 }
 
 // Write queues a JSON log entry and optionally prints it to stdout.
-// If the queue is full, it writes the entry to the fallback instead.
+// If the queue is full or closed, it writes the entry to the fallback instead.
 func (w *KafkaHook) Write(p []byte) (int, error) {
 	line := string(bytes.TrimSuffix(p, []byte("\n")))
 
 	w.mu.Lock()
-	if w.closed {
-		w.mu.Unlock()
-		return 0, os.ErrClosed
-	}
 	if w.lines == nil {
 		w.mu.Unlock()
 		return 0, errors.New("Kafka log hook must be initialized with NewKafkaHook")
+	}
+	if w.closed {
+		w.mu.Unlock()
+		if err := w.fallback.writeLine(line); err != nil {
+			return 0, err
+		}
+		return len(p), nil
 	}
 	queued := false
 	select {

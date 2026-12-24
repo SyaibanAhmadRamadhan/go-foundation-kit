@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/SyaibanAhmadRamadhan/go-foundation-kit/internal/locallog"
+	"github.com/rs/zerolog/log"
 	"gopkg.in/natefinch/lumberjack.v2"
 )
 
@@ -36,11 +36,10 @@ func isErrorLogLine(p []byte) bool {
 }
 
 func (w *rotatingWriter) Close() {
+	log.Info().Str("service", w.serviceName).Str("namespace", w.serviceNamespace).
+		Str("env", w.env).Msg("closing rotating log writer")
 	w.errorLogFile.Close()
 	w.logFile.Close()
-	logger := locallog.New()
-	logger.Info().Str("service", w.serviceName).Str("namespace", w.serviceNamespace).
-		Str("env", w.env).Msg("close rotating log writer successfully")
 }
 
 func NewRotatingWriter(filename string, maxSizeMB, maxBackups, maxAgeDays int, compress bool,

@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/SyaibanAhmadRamadhan/go-foundation-kit/internal/locallog"
+	"github.com/rs/zerolog/log"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
@@ -122,7 +122,6 @@ func (m *metricBuilder) Init(ctx context.Context, serviceName string) (func(), e
 		return nil, fmt.Errorf("otel meter builder initialization failed: %w", m.initErr)
 	}
 
-	logger := locallog.New()
 	var opts []sdkmetric.Option
 	if m.reader != nil {
 		opts = append(opts, sdkmetric.WithReader(m.reader))
@@ -131,7 +130,7 @@ func (m *metricBuilder) Init(ctx context.Context, serviceName string) (func(), e
 			reader := sdkmetric.NewPeriodicReader(m.exporter, m.periodicReaderOpts...)
 			opts = append(opts, sdkmetric.WithReader(reader))
 		} else {
-			logger.Warn().Msg("no metric exporter configured; metric will be a no-op")
+			log.Warn().Msg("no metric exporter configured; metric will be a no-op")
 		}
 	}
 
@@ -159,19 +158,19 @@ func (m *metricBuilder) Init(ctx context.Context, serviceName string) (func(), e
 		ctxShutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 
-		logger.Info().Msg("shutting down OpenTelemetry meter provider...")
+		log.Info().Msg("shutting down OpenTelemetry meter provider...")
 
 		if err := mp.Shutdown(ctxShutdown); err != nil {
-			logger.Error().Err(err).Msg("failed to shutdown meter provider")
+			log.Error().Err(err).Msg("failed to shutdown meter provider")
 		} else {
-			logger.Info().Msg("meter provider shutdown complete")
+			log.Info().Msg("meter provider shutdown complete")
 		}
 
 		if m.exporter != nil {
 			if err := m.exporter.Shutdown(ctxShutdown); err != nil {
-				logger.Error().Err(err).Msg("failed to shutdown meter exporter")
+				log.Error().Err(err).Msg("failed to shutdown meter exporter")
 			} else {
-				logger.Info().Msg("meter exporter shutdown complete")
+				log.Info().Msg("meter exporter shutdown complete")
 			}
 		}
 	}
