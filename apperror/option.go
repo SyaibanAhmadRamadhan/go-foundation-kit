@@ -11,7 +11,10 @@ func WithPublicMessage(msg string) Option {
 
 func WithStack() Option {
 	return func(e *Error) {
-		e.Stack = Stack()
+		filters := getErrorStackSkipPackages()
+		stack := buildStack(3, filters)
+		e.Stack = stack
+		e.filteredStack = &stack
 	}
 }
 

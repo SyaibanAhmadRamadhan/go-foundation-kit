@@ -273,25 +273,29 @@ func (h *EchoxHelper) ErrorResponse(c *echo.Context, err error) error {
 	apperr, ok := apperror.As(err)
 	httpCode := http.StatusInternalServerError
 	msg := "Internal server error"
+	var stack string
 	if ok {
 		httpCode = apperr.Code.ToHTTPCode()
 		msg = apperr.PublicMessage
-		c.Set(errKeyValue, apperr.PrettyErrorStack())
+		stack = apperr.PrettyErrorStack()
+		logMessage := apperr.Message
+		if stack != "" {
+			logMessage += "\n\nStack trace:\n" + stack
+		}
+		c.Set(errKeyValue, logMessage)
 	} else {
 		c.Set(errKeyValue, err.Error())
 	}
 
 	if h.DebugMode {
-		stackmsg := apperr.PrettyErrorStack()
 		return c.JSON(httpCode, map[string]any{
 			h.keyJsonMessage: msg,
-			"stack":          stackToSlice(stackmsg),
-		})
-	} else {
-		return c.JSON(httpCode, map[string]string{
-			h.keyJsonMessage: msg,
+			"stack":          stackToSlice(stack),
 		})
 	}
+	return c.JSON(httpCode, map[string]string{
+		h.keyJsonMessage: msg,
+	})
 }
 
 func stackToSlice(stack string) []string {

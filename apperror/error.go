@@ -29,6 +29,8 @@ type Error struct {
 	Stack string
 
 	Cause error // <- tambah
+
+	filteredStack *string
 }
 
 func (e *Error) Unwrap() error { return e.Cause }
@@ -52,17 +54,10 @@ func (e *Error) Error() string {
 }
 
 func (e *Error) PrettyErrorStack() string {
-	msg := PrettyExistingStack(
-		[]string{
-			"github.com/SyaibanAhmadRamadhan/go-foundation-kit/apperror",
-			"github.com/labstack/echo/v5",
-			"github.com/SyaibanAhmadRamadhan/go-foundation-kit/http/server",
-			"net/http.serverHandler.ServeHTTP",
-			"net/http.(*conn).serve",
-		}, e.Message,
-	)
-
-	return msg
+	if e.Stack == "" || (e.filteredStack != nil && e.Stack == *e.filteredStack) {
+		return e.Stack
+	}
+	return PrettyExistingStack(getErrorStackSkipPackages(), e.Stack)
 }
 
 func New(code Code, internalMsg string, opts ...Option) error {

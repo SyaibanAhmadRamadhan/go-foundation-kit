@@ -6,21 +6,71 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
 )
 
-func Stack() string {
+var defaultErrorStackSkipPkgs = [...]string{
+	"github.com/SyaibanAhmadRamadhan/go-foundation-kit/apperror.",
+	"github.com/labstack/echo/v5",
+	"github.com/SyaibanAhmadRamadhan/go-foundation-kit/http/server",
+	"net/http.serverHandler.ServeHTTP",
+	"net/http.(*conn).serve",
+}
+
+var (
+	errorStackSkipPkgsMu sync.RWMutex
+	errorStackSkipPkgs   = defaultErrorStackSkipPkgs[:]
+)
+
+// SetErrorStackSkipPackages replaces the global substring filters for stack
+// frame function names. Pass nil to restore the defaults, or an empty non-nil
+// slice to skip only runtime frames.
+//
+// Prefer setting this once at startup. Changing it concurrently is safe, but
+// the new filters only apply to future captures and to manually supplied stacks
+// when they are formatted. Previously filtered stacks are not rebuilt.
+func SetErrorStackSkipPackages(pkgs []string) {
+	filters := defaultErrorStackSkipPkgs[:]
+	if pkgs != nil {
+		filters = slices.Clone(pkgs)
+	}
+
+	errorStackSkipPkgsMu.Lock()
+	errorStackSkipPkgs = filters
+	errorStackSkipPkgsMu.Unlock()
+}
+
+func getErrorStackSkipPackages() []string {
+	errorStackSkipPkgsMu.RLock()
+	filters := errorStackSkipPkgs
+	errorStackSkipPkgsMu.RUnlock()
+	return filters
+}
+
+func buildStack(skip int, skipPkgs []string) string {
+	var pcs [64]uintptr
+	n := runtime.Callers(skip, pcs[:])
+	if n == 0 {
+		return ""
+	}
+
 	var b strings.Builder
-	pcs := make([]uintptr, 64)
-	n := runtime.Callers(3, pcs)
+	var line [20]byte
 	frames := runtime.CallersFrames(pcs[:n])
 	for {
 		frame, more := frames.Next()
-		fmt.Fprintf(&b, "  %s\n    %s:%d\n",
-			frame.Function,
-			filepath.Base(frame.File),
-			frame.Line,
-		)
+		if skipPkgs == nil || !shouldSkipStackFrame(frame.Function, skipPkgs) {
+			b.WriteString("  ")
+			b.WriteString(frame.Function)
+			b.WriteString("\n    ")
+			b.WriteString(filepath.Base(frame.File))
+			b.WriteByte(':')
+			b.Write(strconv.AppendInt(line[:0], int64(frame.Line), 10))
+			b.WriteByte('\n')
+		}
 		if !more {
 			break
 		}
@@ -137,25 +187,6 @@ func PrettyExistingStack(skipPkgs []string, existingStack string) string {
 		lines = append(lines, s)
 	}
 
-	shouldSkip := func(fn string) bool {
-		if fn == "" {
-			return true
-		}
-		if strings.HasPrefix(fn, "runtime.") {
-			return true
-		}
-		for _, p := range skipPkgs {
-			p = strings.TrimSpace(p)
-			if p == "" {
-				continue
-			}
-			if strings.Contains(fn, p) {
-				return true
-			}
-		}
-		return false
-	}
-
 	var b strings.Builder
 
 	// parse in pairs: [func, file]
@@ -170,7 +201,7 @@ func PrettyExistingStack(skipPkgs []string, existingStack string) string {
 		isFileLine := file != "" && (strings.Contains(file, ".go:") || strings.Contains(file, ":"))
 		if !isFileLine {
 			// single line frame (fallback)
-			if !shouldSkip(fn) {
+			if !shouldSkipStackFrame(fn, skipPkgs) {
 				b.WriteString("  ")
 				b.WriteString(fn)
 				b.WriteString("\n")
@@ -180,7 +211,7 @@ func PrettyExistingStack(skipPkgs []string, existingStack string) string {
 		}
 
 		// normal pair
-		if !shouldSkip(fn) {
+		if !shouldSkipStackFrame(fn, skipPkgs) {
 			b.WriteString("  ")
 			b.WriteString(fn)
 			b.WriteString("\n    ")
@@ -192,4 +223,16 @@ func PrettyExistingStack(skipPkgs []string, existingStack string) string {
 	}
 
 	return b.String()
+}
+
+func shouldSkipStackFrame(fn string, skipPkgs []string) bool {
+	if fn == "" || strings.HasPrefix(fn, "runtime.") {
+		return true
+	}
+	for _, pkg := range skipPkgs {
+		if pkg = strings.TrimSpace(pkg); pkg != "" && strings.Contains(fn, pkg) {
+			return true
+		}
+	}
+	return false
 }
