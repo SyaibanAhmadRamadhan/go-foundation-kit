@@ -112,14 +112,12 @@ func parseZerologLevel(level string) zerolog.Level {
 	}
 }
 
-// Start returns a zerolog event enriched with OpenTelemetry trace and span IDs extracted from context.
-// This is useful for logging within distributed tracing environments.
+// LogEvent returns a zerolog event enriched with trace, span, and request IDs from ctx.
 //
 // Example:
 //
-//	log := observability.Start(ctx, zerolog.InfoLevel)
-//	log.Msg("some message")
-func Start(ctx context.Context, level zerolog.Level) *zerolog.Event {
+//	observability.LogEvent(ctx, zerolog.InfoLevel).Msg("some message")
+func LogEvent(ctx context.Context, level zerolog.Level) *zerolog.Event {
 	traceID := ""
 	spanID := ""
 	spanContext := trace.SpanContextFromContext(ctx)
@@ -151,6 +149,13 @@ func Start(ctx context.Context, level zerolog.Level) *zerolog.Event {
 	default:
 		return log.Info().Str("trace_id", traceID).Str("span_id", spanID).Str("request_id", requestID)
 	}
+}
+
+// Start returns a log event enriched with context IDs.
+//
+// Deprecated: use LogEvent instead.
+func Start(ctx context.Context, level zerolog.Level) *zerolog.Event {
+	return LogEvent(ctx, level)
 }
 
 type requestID string

@@ -118,7 +118,7 @@ func (h *ObservabilityHook) After(ctx context.Context, info *HookInfo) {
 		return
 	}
 
-	e := observability.Start(ctx, h.level(isSlow, hasErr)).
+	e := observability.LogEvent(ctx, h.level(isSlow, hasErr)).
 		Str("op", string(info.Op)).
 		Bool("in_tx", info.InTx).
 		Dur("duration", dur).

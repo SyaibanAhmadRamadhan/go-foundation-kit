@@ -128,7 +128,7 @@ func (l *Loader[T]) watch(onChange func(*T, error)) error {
 
 	return l.fileProvider.Watch(func(_ any, werr error) {
 		if werr != nil {
-			observability.Start(context.Background(), zerolog.ErrorLevel).
+			observability.LogEvent(context.Background(), zerolog.ErrorLevel).
 				Err(werr).Msgf("failed watcher file: %s", l.filepath)
 			if onChange != nil && (l.k.Bool(l.opt.callbackOnChangeWhenOnKeyTrue) || l.opt.callbackOnChangeWhenOnKeyTrue == "") {
 				onChange(nil, fmt.Errorf("watch error: %w", werr))
@@ -137,7 +137,7 @@ func (l *Loader[T]) watch(onChange func(*T, error)) error {
 		}
 
 		if err := l.loadOnce(); err != nil {
-			observability.Start(context.Background(), zerolog.ErrorLevel).
+			observability.LogEvent(context.Background(), zerolog.ErrorLevel).
 				Err(err).Msgf("failed load file: %s", l.filepath)
 			if onChange != nil && (l.k.Bool(l.opt.callbackOnChangeWhenOnKeyTrue) || l.opt.callbackOnChangeWhenOnKeyTrue == "") {
 				onChange(nil, err)
