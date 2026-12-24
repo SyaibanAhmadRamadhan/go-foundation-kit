@@ -1,52 +1,170 @@
 package loghook
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"log/slog"
+	"os"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/segmentio/kafka-go"
 )
 
-// KafkaHook is a custom log writer that sends log entries to a Kafka topic.
-// It can optionally print logs to the terminal in non-production environments.
-type KafkaHook struct {
-	Writer            *kafka.Writer // Kafka writer instance.
-	Topic             string        // Kafka topic where logs will be published.
+// KafkaHookConfig configures the writer and metadata for Kafka logs.
+type KafkaHookConfig struct {
+	Writer            *kafka.Writer // Kafka writer configured with the log topic.
 	Env               string        // Current environment (e.g., "production", "staging", "development").
 	ServiceNamespace  string        // Optional namespace for service name.
 	ServiceName       string        // Name of the service generating logs.
 	ServiceInstanceID string        // Unique instance ID (e.g., pod name).
 	ServiceVersion    string        // Application version.
 	OnlySink          bool          // If true, logs are only sent to the sink and not printed to the terminal.
+
+	BatchSize     int64         // Max logs per batch; defaults to 10 when non-positive.
+	QueueCapacity int64         // Max queued logs; defaults to 1024 when non-positive.
+	FlushInterval time.Duration // Flush interval; defaults to 3 seconds when non-positive.
 }
 
-// Write implements the io.Writer interface for KafkaHook.
-// It sends the log `p` to Kafka, optionally printing it to the terminal based on environment.
-//
-// Log payload is expected to be in JSON format.
-// It enriches Kafka headers with fields like level, trace_id, span_id, and status_code (if present).
-func (w *KafkaHook) Write(p []byte) (n int, err error) {
-	if w.Env != "production" && !w.OnlySink {
-		slog.Info("log output (non-production)",
-			slog.String("service", w.ServiceName),
-			slog.String("namespace", w.ServiceNamespace),
-			slog.String("instance", w.ServiceInstanceID),
-			slog.String("env", w.Env),
-			slog.String("version", w.ServiceVersion),
-			slog.String("log", string(p)),
-		)
+// KafkaHook queues log entries for delivery to Kafka. Create it with NewKafkaHook
+// and call Close to flush the queue and close the Kafka writer.
+type KafkaHook struct {
+	config    KafkaHookConfig
+	mu        sync.Mutex
+	lines     chan string
+	done      chan struct{}
+	closed    bool
+	dropped   atomic.Uint64
+	closeOnce sync.Once
+	closeErr  error
+}
+
+const (
+	defaultKafkaQueueCapacity = 1024
+	defaultKafkaBatchSize     = 10
+	defaultKafkaFlushInterval = 3 * time.Second
+)
+
+// NewKafkaHook initializes the queue and starts the background Kafka sender.
+func NewKafkaHook(cfg KafkaHookConfig) (*KafkaHook, error) {
+	if cfg.Writer == nil {
+		return nil, errors.New("Kafka log hook requires a writer")
 	}
+	if cfg.QueueCapacity <= 0 {
+		cfg.QueueCapacity = defaultKafkaQueueCapacity
+	}
+	if cfg.BatchSize <= 0 {
+		cfg.BatchSize = defaultKafkaBatchSize
+	}
+	if cfg.FlushInterval <= 0 {
+		cfg.FlushInterval = defaultKafkaFlushInterval
+	}
+	hook := &KafkaHook{
+		config: cfg,
+		lines:  make(chan string, cfg.QueueCapacity),
+		done:   make(chan struct{}),
+	}
+	go hook.run()
+	return hook, nil
+}
+
+// Write queues a JSON log entry and optionally prints it to stdout.
+// If the queue is full, it drops the entry from Kafka delivery without blocking.
+func (w *KafkaHook) Write(p []byte) (int, error) {
+	line := string(bytes.TrimSuffix(p, []byte("\n")))
+
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return 0, os.ErrClosed
+	}
+	if w.lines == nil {
+		w.mu.Unlock()
+		return 0, errors.New("Kafka log hook must be initialized with NewKafkaHook")
+	}
+	select {
+	case w.lines <- line:
+	default:
+		w.dropped.Add(1)
+	}
+	w.mu.Unlock()
+
+	if !w.config.OnlySink {
+		fmt.Fprintln(os.Stdout, line)
+	}
+	return len(p), nil
+}
+
+// Close stops accepting entries, drains the queue, and closes the Kafka writer.
+func (w *KafkaHook) Close() error {
+	w.closeOnce.Do(func() {
+		w.mu.Lock()
+		w.closed = true
+		if w.lines != nil {
+			close(w.lines)
+		}
+		w.mu.Unlock()
+
+		if w.done != nil {
+			<-w.done
+			w.closeErr = w.config.Writer.Close()
+		}
+	})
+	return w.closeErr
+}
+
+func (w *KafkaHook) run() {
+	defer close(w.done)
+	ticker := time.NewTicker(w.config.FlushInterval)
+	defer ticker.Stop()
+
+	var batch []kafka.Message
+	flushBatch := func() {
+		w.flush(batch)
+		clear(batch)
+		batch = batch[:0]
+	}
+	for {
+		select {
+		case line, ok := <-w.lines:
+			if !ok {
+				flushBatch()
+				return
+			}
+			message, err := w.messageFor(line)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Kafka log hook (%s): failed to encode log: %v\n", w.config.ServiceName, err)
+				continue
+			}
+			batch = append(batch, message)
+			if int64(len(batch)) >= w.config.BatchSize {
+				flushBatch()
+			}
+		case <-ticker.C:
+			flushBatch()
+		}
+	}
+}
+
+func (w *KafkaHook) flush(batch []kafka.Message) {
+	if dropped := w.dropped.Swap(0); dropped > 0 {
+		fmt.Fprintf(os.Stderr, "Kafka log hook (%s): queue full, dropped %d log entries\n", w.config.ServiceName, dropped)
+	}
+	if len(batch) == 0 {
+		return
+	}
+	if err := w.config.Writer.WriteMessages(context.Background(), batch...); err != nil {
+		fmt.Fprintf(os.Stderr, "Kafka log hook (%s): failed to send batch: %v\n", w.config.ServiceName, err)
+	}
+}
+
+func (w *KafkaHook) messageFor(line string) (kafka.Message, error) {
 	var payload map[string]any
-	if err := json.Unmarshal(p, &payload); err != nil {
-		slog.Error("KafkaLogWriter: failed to parse log JSON",
-			slog.String("service", w.ServiceName),
-			slog.String("env", w.Env),
-			slog.Any("error", err),
-			slog.String("raw", string(p)),
-		)
-		return len(p), nil
+	if err := json.Unmarshal([]byte(line), &payload); err != nil {
+		return kafka.Message{}, err
 	}
 
 	level := payload["level"]
@@ -54,19 +172,19 @@ func (w *KafkaHook) Write(p []byte) (n int, err error) {
 	spanID := payload["span_id"]
 	traceID := payload["trace_id"]
 
-	job := w.ServiceName
-	if w.ServiceNamespace != "" {
-		job = fmt.Sprintf("%s/%s", w.ServiceNamespace, w.ServiceName)
+	job := w.config.ServiceName
+	if w.config.ServiceNamespace != "" {
+		job = fmt.Sprintf("%s/%s", w.config.ServiceNamespace, w.config.ServiceName)
 	}
 
 	headers := []kafka.Header{
 		{Key: "job", Value: []byte(job)},
-		{Key: "instance", Value: []byte(w.ServiceInstanceID)},
-		{Key: "deployment_environment", Value: []byte(w.Env)},
-		{Key: "version", Value: []byte(w.ServiceVersion)},
+		{Key: "instance", Value: []byte(w.config.ServiceInstanceID)},
+		{Key: "deployment_environment", Value: []byte(w.config.Env)},
+		{Key: "version", Value: []byte(w.config.ServiceVersion)},
 		{Key: "level", Value: fmt.Appendf(nil, "%v", level)},
-		{Key: "service_namespace", Value: []byte(w.ServiceNamespace)},
-		{Key: "service_name", Value: []byte(w.ServiceName)},
+		{Key: "service_namespace", Value: []byte(w.config.ServiceNamespace)},
+		{Key: "service_name", Value: []byte(w.config.ServiceName)},
 	}
 
 	if statusCode != nil {
@@ -85,36 +203,12 @@ func (w *KafkaHook) Write(p []byte) (n int, err error) {
 		})
 	}
 
-	if traceID == nil {
-		slog.Warn("KafkaLogWriter: log entry missing trace_id",
-			slog.String("service", w.ServiceName),
-			slog.String("env", w.Env),
-			slog.Any("payload", payload),
-		)
-	}
-
-	newP, err := json.Marshal(payload)
+	value, err := json.Marshal(payload)
 	if err != nil {
-		slog.Error("KafkaLogWriter: failed to marshal log JSON",
-			slog.String("service", w.ServiceName),
-			slog.String("env", w.Env),
-			slog.Any("error", err),
-			slog.String("raw", string(p)),
-		)
-		return
+		return kafka.Message{}, err
 	}
-	err = w.Writer.WriteMessages(context.Background(), kafka.Message{
-		Value:   newP,
+	return kafka.Message{
+		Value:   value,
 		Headers: headers,
-	})
-	if err != nil {
-		slog.Error("KafkaLogWriter: failed to send log to Kafka",
-			slog.String("service", w.ServiceName),
-			slog.String("env", w.Env),
-			slog.Any("error", err),
-			slog.String("trace_id", fmt.Sprintf("%v", traceID)),
-		)
-	}
-
-	return len(p), nil
+	}, nil
 }

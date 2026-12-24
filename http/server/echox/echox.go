@@ -6,7 +6,7 @@ import (
 	"context"
 	"net/http"
 
-	"github.com/SyaibanAhmadRamadhan/go-foundation-kit/observability/otelxhttp/otelxecho"
+	"github.com/labstack/echo-otel/v5"
 	"github.com/labstack/echo/v5"
 	emiddleware "github.com/labstack/echo/v5/middleware"
 )
@@ -93,7 +93,7 @@ func New(conf Config) *Echox {
 	e := echo.New()
 
 	if conf.UseOtel {
-		e.Use(otelxecho.Middleware(conf.ServiceName))
+		e.Use(echootel.NewMiddleware(conf.ServiceName))
 	}
 
 	e.Use(log(conf.BlacklistRouteLogResponse, conf.SensitiveFields, conf.SkipLoggingPaths))

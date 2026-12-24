@@ -2,15 +2,18 @@ package loghook
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
+	"slices"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
-
-	"github.com/SyaibanAhmadRamadhan/go-foundation-kit/utils/generic"
 )
 
 // LokiPayload represents the payload structure required by Loki's push API.
@@ -26,19 +29,21 @@ type LokiStream struct {
 
 // LokiHookConfig configures the Loki log hook.
 type LokiHookConfig struct {
-	Username          string        // Basic Auth username
-	Password          string        // Basic Auth password
-	Endpoint          string        // Loki push endpoint
-	Env               string        // Environment name (e.g., production)
-	ServiceNamespace  string        // Optional namespace for service name
-	ServiceName       string        // Name of the service
-	ServiceInstanceID string        // Unique instance ID (e.g., pod name)
-	ServiceVersion    string        // Application version
-	OnlySink          bool          // Flag if this hook is only used as sink
-	BatchInterval     time.Duration // Time interval for flushing logs
-	BatchMessageCount int           // Max number of logs per batch
-	LabelKey          []string
-	ExtraInfo         map[string]string // Static extra labels, e.g. {"from":"primary_log"}
+	Username          string // Basic Auth username
+	Password          string // Basic Auth password
+	Endpoint          string // Loki push endpoint
+	Env               string // Environment name (e.g., production)
+	ServiceNamespace  string // Optional namespace for service name
+	ServiceName       string // Name of the service
+	ServiceInstanceID string // Unique instance ID (e.g., pod name)
+	ServiceVersion    string // Deprecated: include version in the log and select it with StreamLabel if needed.
+	OnlySink          bool   // If true, application logs are sent only to Loki.
+	// StreamLabel selects log fields to promote to stream labels. Nil adds no labels from log fields.
+	StreamLabel []string
+
+	BatchSize     int64         // Max logs per batch; defaults to 10 when non-positive.
+	QueueCapacity int64         // Max queued logs; defaults to 1024 when non-positive.
+	FlushInterval time.Duration // Flush interval; defaults to 15 seconds when non-positive.
 }
 
 // lokiHook buffers log entries and pushes them to Loki in batches.
@@ -50,22 +55,27 @@ type lokiHook struct {
 	serviceNamespace  string
 	serviceName       string
 	serviceInstanceID string
-	serviceVersion    string
 	onlySink          bool
-	streamKey         []string
-	extraInfo         map[string]string
 
-	batchMessageCount int
-	mu                sync.Mutex
-	lokiStream        []LokiStream
-	ticker            *time.Ticker
-	stopChan          chan struct{}
-	wg                sync.WaitGroup
+	mu      sync.RWMutex
+	done    chan struct{}
+	lines   chan string
+	closed  bool
+	dropped atomic.Uint64
 }
 
 // NewLokiHook initializes the log hook and starts the background batch flusher.
 // Returns the hook and a shutdown function.
-func NewLokiHook(cfg LokiHookConfig) (*lokiHook, func()) {
+func NewLokiHook(ctx context.Context, cfg LokiHookConfig) (*lokiHook, func()) {
+	if cfg.QueueCapacity <= 0 {
+		cfg.QueueCapacity = 1024
+	}
+	if cfg.BatchSize <= 0 {
+		cfg.BatchSize = 10
+	}
+	if cfg.FlushInterval <= 0 {
+		cfg.FlushInterval = 15 * time.Second
+	}
 	hook := &lokiHook{
 		username:          cfg.Username,
 		password:          cfg.Password,
@@ -74,32 +84,16 @@ func NewLokiHook(cfg LokiHookConfig) (*lokiHook, func()) {
 		serviceNamespace:  cfg.ServiceNamespace,
 		serviceName:       cfg.ServiceName,
 		serviceInstanceID: cfg.ServiceInstanceID,
-		serviceVersion:    cfg.ServiceVersion,
 		onlySink:          cfg.OnlySink,
-		extraInfo:         cfg.ExtraInfo,
 
-		batchMessageCount: cfg.BatchMessageCount,
-		lokiStream:        make([]LokiStream, 0, cfg.BatchMessageCount),
-		stopChan:          make(chan struct{}),
-		ticker:            time.NewTicker(cfg.BatchInterval),
-		streamKey:         cfg.LabelKey,
-	}
-
-	streamKeyStd := []string{
-		"status_code", "status", "path", "method", "span_id", "trace_id", "request_id",
-	}
-	if hook.streamKey == nil {
-		hook.streamKey = streamKeyStd
-	} else {
-		hook.streamKey = append(hook.streamKey, streamKeyStd...)
-		hook.streamKey = generic.UniqueSlice(hook.streamKey, func(s string) string {
-			return s
-		})
+		done:    make(chan struct{}),
+		mu:      sync.RWMutex{},
+		lines:   make(chan string, cfg.QueueCapacity),
+		dropped: atomic.Uint64{},
 	}
 
 	// Start background sender
-	hook.wg.Add(1)
-	go hook.batchSender()
+	go hook.run(ctx, slices.Clone(cfg.StreamLabel), cfg.FlushInterval, cfg.BatchSize)
 
 	return hook, func() {
 		slog.Info("shutting down loki hook...",
@@ -107,104 +101,130 @@ func NewLokiHook(cfg LokiHookConfig) (*lokiHook, func()) {
 			slog.String("service", hook.serviceName),
 			slog.String("namespace", hook.serviceNamespace),
 		)
-		close(hook.stopChan)
-		hook.wg.Wait()
-		hook.ticker.Stop()
+		hook.mu.Lock()
+		if !hook.closed {
+			hook.closed = true
+			close(hook.lines)
+		}
+		hook.mu.Unlock()
+		<-hook.done
 	}
 }
 
-// Write adds a log message to the batch. If batch is full, triggers flush.
-func (w *lokiHook) Write(p []byte) (n int, err error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
+// Write queues a log message for the batch sender and optionally prints it to stdout.
+func (w *lokiHook) Write(data []byte) (n int, err error) {
+	line := string(bytes.TrimSuffix(data, []byte("\n")))
 
-	var payload map[string]any
-	if err := json.Unmarshal(p, &payload); err != nil {
-		slog.Error("LokiLogWriter: failed to parse log JSON",
-			slog.String("service", w.serviceName),
-			slog.String("env", w.env),
-			slog.Any("error", err),
-			slog.String("raw", string(p)),
-		)
-		return len(p), nil
+	w.mu.RLock()
+	if w.closed {
+		w.mu.RUnlock()
+		return 0, os.ErrClosed
 	}
 
-	level := payload["level"]
+	select {
+	case w.lines <- line:
+	default:
+		w.dropped.Add(1)
+	}
+	w.mu.RUnlock()
 
-	job := w.serviceName
-	if w.serviceNamespace != "" {
-		job = fmt.Sprintf("%s/%s", w.serviceNamespace, w.serviceName)
+	if !w.onlySink {
+		// Write directly to stdout so the log cannot be routed back into this hook.
+		fmt.Fprintln(os.Stdout, line)
+	}
+	return len(data), nil
+}
+
+// run groups queued log entries by label set and flushes the batch.
+func (w *lokiHook) run(ctx context.Context, streamLabels []string, flushInterval time.Duration, batchSize int64) {
+	defer close(w.done)
+	ticker := time.NewTicker(flushInterval)
+	defer ticker.Stop()
+
+	var streams []LokiStream
+	streamIndexes := make(map[string]int)
+	var entryCount int64
+	flushBatch := func() {
+		w.flush(ctx, streams)
+		clear(streams)
+		streams = streams[:0]
+		clear(streamIndexes)
+		entryCount = 0
 	}
 
-	stream := map[string]string{
-		"job":                    job,
+	for {
+		select {
+		case line, ok := <-w.lines:
+			if !ok {
+				flushBatch()
+				return
+			}
+
+			var payload map[string]any
+			if err := json.Unmarshal([]byte(line), &payload); err != nil {
+				slog.Error("LokiLogWriter: failed to parse log JSON",
+					slog.String("service", w.serviceName),
+					slog.String("env", w.env),
+					slog.Any("error", err),
+					slog.String("raw", line),
+				)
+				continue
+			}
+			labels := w.labelsFor(payload, streamLabels)
+			// JSON sorts map keys and can always encode map[string]string.
+			encodedLabels, _ := json.Marshal(labels)
+			key := string(encodedLabels)
+			index, exists := streamIndexes[key]
+			if !exists {
+				index = len(streams)
+				streamIndexes[key] = index
+				streams = append(streams, LokiStream{Stream: labels})
+			}
+
+			entry := [2]string{strconv.FormatInt(time.Now().UnixNano(), 10), line}
+			streams[index].Values = append(streams[index].Values, entry)
+			entryCount++
+			if entryCount >= batchSize {
+				flushBatch()
+			}
+		case <-ticker.C:
+			flushBatch()
+		}
+	}
+}
+
+func (w *lokiHook) labelsFor(payload map[string]any, streamLabels []string) map[string]string {
+	labels := map[string]string{
 		"instance":               w.serviceInstanceID,
 		"deployment_environment": w.env,
-		"version":                w.serviceVersion,
-		"level":                  fmt.Sprintf("%v", level),
+		"level":                  fmt.Sprintf("%v", payload["level"]),
 		"service_namespace":      w.serviceNamespace,
 		"service_name":           w.serviceName,
 	}
 
-	for _, k := range w.streamKey {
-		if k == "deployment_environment" || k == "job" || k == "instance" || k == "level" || k == "version" || k == "service_namespace" || k == "service_name" {
+	// Log fields cannot override built-in labels.
+	for _, k := range streamLabels {
+		if _, exists := labels[k]; exists {
 			continue
 		}
 		if v := payload[k]; v != nil {
-			stream[k] = fmt.Sprintf("%v", v)
+			labels[k] = fmt.Sprintf("%v", v)
 		}
 	}
-	for k, v := range w.extraInfo {
-		if k == "deployment_environment" || k == "job" || k == "instance" || k == "level" || k == "version" || k == "service_namespace" || k == "service_name" {
-			continue
-		}
-		stream[k] = v
-	}
-
-	now := time.Now().UnixNano()
-	lokiStream := LokiStream{
-		Stream: stream,
-		Values: [][2]string{
-			{fmt.Sprintf("%d", now), string(p)},
-		},
-	}
-
-	w.lokiStream = append(w.lokiStream, lokiStream)
-
-	if len(w.lokiStream) > w.batchMessageCount {
-		w.flush()
-	}
-
-	return len(p), nil
-}
-
-// batchSender runs in background to flush logs periodically or on shutdown.
-func (w *lokiHook) batchSender() {
-	defer w.wg.Done()
-
-	for {
-		select {
-		case <-w.ticker.C:
-			w.mu.Lock()
-			w.flush()
-			w.mu.Unlock()
-		case <-w.stopChan:
-			w.mu.Lock()
-			w.flush()
-			w.mu.Unlock()
-			return
-		}
-	}
+	return labels
 }
 
 // flush sends the current batch to Loki using HTTP POST with Basic Auth.
-func (w *lokiHook) flush() {
-	if len(w.lokiStream) == 0 {
+func (w *lokiHook) flush(ctx context.Context, streams []LokiStream) {
+	if dropped := w.dropped.Swap(0); dropped > 0 {
+		fmt.Fprintf(os.Stderr, "Loki queue full, dropped %d log entries\n", dropped)
+	}
+	if len(streams) == 0 {
 		return
 	}
 
 	bodyReqStruct := LokiPayload{
-		Streams: w.lokiStream,
+		Streams: streams,
 	}
 
 	body, err := json.Marshal(bodyReqStruct)
@@ -218,7 +238,7 @@ func (w *lokiHook) flush() {
 		return
 	}
 
-	req, err := http.NewRequest(http.MethodPost, w.endpoint, bytes.NewBuffer(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, w.endpoint, bytes.NewReader(body))
 	if err != nil {
 		slog.Error("LokiLogWriter: failed to create new http request loki",
 			slog.String("service", w.serviceName),
@@ -255,6 +275,4 @@ func (w *lokiHook) flush() {
 		}
 		fmt.Println(string(bytes))
 	}
-
-	w.lokiStream = w.lokiStream[:0]
 }

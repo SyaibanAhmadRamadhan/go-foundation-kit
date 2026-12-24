@@ -3,7 +3,7 @@ package pgxx
 import (
 	"time"
 
-	"github.com/SyaibanAhmadRamadhan/go-foundation-kit/observability/otelpgx"
+	"github.com/exaring/otelpgx"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -29,12 +29,10 @@ func (o optFunc) apply(cfg *rdbmsConfig) {
 	o(cfg)
 }
 
+// WithOtel enables OpenTelemetry instrumentation for pgx connections.
 func WithOtel(opts ...otelpgx.Option) Option {
 	return optFunc(func(cfg *rdbmsConfig) {
-		opts = append(opts, otelpgx.WithTrimSQLInSpanName())
-		cfg.pool.ConnConfig.Tracer = otelpgx.NewTracer(
-			opts...,
-		)
+		cfg.pool.ConnConfig.Tracer = otelpgx.NewTracer(opts...)
 	})
 }
 
