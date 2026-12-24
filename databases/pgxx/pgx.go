@@ -25,6 +25,7 @@ type rdbms struct {
 }
 
 // NewRDBMS creates a new RDBMS backed by a pgx connection pool.
+// The cleanup closes the pool and drains any asynchronous hook events.
 func NewRDBMS(conn string, opts ...Option) (*rdbms, func(), error) {
 	poolCfg, err := pgxpool.ParseConfig(conn)
 	if err != nil {
@@ -36,16 +37,28 @@ func NewRDBMS(conn string, opts ...Option) (*rdbms, func(), error) {
 		o.apply(internalCfg)
 	}
 
+	closeAsyncHooks := func() {
+		for _, hook := range internalCfg.hooks {
+			if hook, ok := hook.(*asyncHook); ok {
+				hook.queue.Close()
+			}
+		}
+	}
+
 	db, err := pgxpool.NewWithConfig(context.Background(), internalCfg.pool)
 	if err != nil {
+		closeAsyncHooks()
 		return nil, nil, fmt.Errorf("connect to database: %w", err)
 	}
 
 	return &rdbms{
-		db:            db,
-		queryExecutor: db,
-		hooks:         internalCfg.hooks,
-	}, db.Close, nil
+			db:            db,
+			queryExecutor: db,
+			hooks:         internalCfg.hooks,
+		}, func() {
+			db.Close()
+			closeAsyncHooks()
+		}, nil
 }
 
 // newRDBMSWithExecutor creates a transactional RDBMS that uses the given executor.
@@ -172,7 +185,7 @@ func (s *rdbms) DoTx(ctx context.Context, opt pgx.TxOptions, fn func(tx RDBMS) e
 		opt = pgx.TxOptions{IsoLevel: pgx.ReadCommitted, AccessMode: pgx.ReadWrite}
 	}
 
-	beg := &HookInfo{Op: OpTxBegin, InTx: true}
+	beg := &HookInfo{Op: OpTxBegin, InTx: true, Start: time.Now()}
 	ctx = s.callBefore(ctx, beg)
 	tx, err := s.db.BeginTx(ctx, opt)
 	beg.Err = err
@@ -184,7 +197,7 @@ func (s *rdbms) DoTx(ctx context.Context, opt pgx.TxOptions, fn func(tx RDBMS) e
 
 	defer func() {
 		if p := recover(); p != nil {
-			roll := &HookInfo{Op: OpTxRollback, InTx: true, Err: fmt.Errorf("panic: %v", p)}
+			roll := &HookInfo{Op: OpTxRollback, InTx: true, Err: fmt.Errorf("panic: %v", p), Start: time.Now()}
 			ctx = s.callBefore(ctx, roll)
 			_ = tx.Rollback(ctx)
 			roll.End = time.Now()
@@ -193,7 +206,7 @@ func (s *rdbms) DoTx(ctx context.Context, opt pgx.TxOptions, fn func(tx RDBMS) e
 		}
 
 		if err != nil {
-			roll := &HookInfo{Op: OpTxRollback, InTx: true, Err: err}
+			roll := &HookInfo{Op: OpTxRollback, InTx: true, Err: err, Start: time.Now()}
 			ctx = s.callBefore(ctx, roll)
 			if errRollback := tx.Rollback(ctx); errRollback != nil && !errors.Is(err, sql.ErrTxDone) {
 				err = errors.Join(err, errRollback)
@@ -204,7 +217,7 @@ func (s *rdbms) DoTx(ctx context.Context, opt pgx.TxOptions, fn func(tx RDBMS) e
 			return
 		}
 
-		cm := &HookInfo{Op: OpTxCommit, InTx: true}
+		cm := &HookInfo{Op: OpTxCommit, InTx: true, Start: time.Now()}
 		ctx = s.callBefore(ctx, cm)
 		if errCommit := tx.Commit(ctx); errCommit != nil && !errors.Is(errCommit, sql.ErrTxDone) {
 			err = errors.Join(err, errCommit)
@@ -227,7 +240,7 @@ func (s *rdbms) DoTxContext(
 		opt = pgx.TxOptions{IsoLevel: pgx.ReadCommitted, AccessMode: pgx.ReadWrite}
 	}
 
-	beg := &HookInfo{Op: OpTxBegin, InTx: true}
+	beg := &HookInfo{Op: OpTxBegin, InTx: true, Start: time.Now()}
 	ctx = s.callBefore(ctx, beg)
 	tx, err := s.db.BeginTx(ctx, opt)
 	beg.Err = err
@@ -239,7 +252,7 @@ func (s *rdbms) DoTxContext(
 
 	defer func() {
 		if p := recover(); p != nil {
-			roll := &HookInfo{Op: OpTxRollback, InTx: true, Err: fmt.Errorf("panic: %v", p)}
+			roll := &HookInfo{Op: OpTxRollback, InTx: true, Err: fmt.Errorf("panic: %v", p), Start: time.Now()}
 			ctx = s.callBefore(ctx, roll)
 			_ = tx.Rollback(ctx)
 			roll.End = time.Now()
@@ -248,7 +261,7 @@ func (s *rdbms) DoTxContext(
 		}
 
 		if err != nil {
-			roll := &HookInfo{Op: OpTxRollback, InTx: true, Err: err}
+			roll := &HookInfo{Op: OpTxRollback, InTx: true, Err: err, Start: time.Now()}
 			ctx = s.callBefore(ctx, roll)
 			if errRollback := tx.Rollback(ctx); errRollback != nil && !errors.Is(err, sql.ErrTxDone) {
 				err = errors.Join(err, errRollback)
@@ -259,7 +272,7 @@ func (s *rdbms) DoTxContext(
 			return
 		}
 
-		cm := &HookInfo{Op: OpTxCommit, InTx: true}
+		cm := &HookInfo{Op: OpTxCommit, InTx: true, Start: time.Now()}
 		ctx = s.callBefore(ctx, cm)
 		if errCommit := tx.Commit(ctx); errCommit != nil && !errors.Is(errCommit, sql.ErrTxDone) {
 			err = errors.Join(err, errCommit)

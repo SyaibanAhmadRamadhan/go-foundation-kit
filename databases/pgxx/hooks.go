@@ -40,6 +40,25 @@ type DBHook interface {
 	After(ctx context.Context, info *HookInfo)
 }
 
+// BaseHook is a DBHook with optional callbacks. Its zero value does nothing.
+type BaseHook struct {
+	BeforeFunc func(context.Context, *HookInfo) context.Context
+	AfterFunc  func(context.Context, *HookInfo)
+}
+
+func (h BaseHook) Before(ctx context.Context, info *HookInfo) context.Context {
+	if h.BeforeFunc != nil {
+		return h.BeforeFunc(ctx, info)
+	}
+	return ctx
+}
+
+func (h BaseHook) After(ctx context.Context, info *HookInfo) {
+	if h.AfterFunc != nil {
+		h.AfterFunc(ctx, info)
+	}
+}
+
 const (
 	ObservabilityLogAll         ObservabilityLogMode = "all"
 	ObservabilityLogSlow        ObservabilityLogMode = "slow"
@@ -59,12 +78,10 @@ type DebugHook struct {
 }
 
 func (h *DebugHook) Before(ctx context.Context, info *HookInfo) context.Context {
-	info.Start = time.Now()
 	return ctx
 }
 
 func (h *DebugHook) After(ctx context.Context, info *HookInfo) {
-	info.End = time.Now()
 	dur := info.End.Sub(info.Start)
 
 	attrs := []slog.Attr{
@@ -90,12 +107,10 @@ type ObservabilityHook struct {
 }
 
 func (h *ObservabilityHook) Before(ctx context.Context, info *HookInfo) context.Context {
-	info.Start = time.Now()
 	return ctx
 }
 
 func (h *ObservabilityHook) After(ctx context.Context, info *HookInfo) {
-	info.End = time.Now()
 	dur := info.End.Sub(info.Start)
 	isSlow := dur >= h.slowThreshold()
 	hasErr := info.Err != nil

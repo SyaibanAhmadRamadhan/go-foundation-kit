@@ -62,8 +62,8 @@ func (r *rdbms) QueryContext(ctx context.Context, query string, args ...any) (*s
 
 // QueryRowContext executes a query that is expected to return at most one row.
 // Errors from the underlying driver are usually reported at Scan time on the returned *sql.Row.
-// Hook timing is recorded (OpQueryRow). Any immediate driver error will be set on HookInfo.Err.
-func (r *rdbms) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+// Hook timing and Row.Err are recorded (OpQueryRow); Scan still reports scan errors.
+func (r *rdbms) QueryRowContext(ctx context.Context, query string, args ...any) (row *sql.Row) {
 	info := &HookInfo{
 		Op:       OpQueryRow,
 		SQL:      query,
@@ -73,7 +73,13 @@ func (r *rdbms) QueryRowContext(ctx context.Context, query string, args ...any) 
 		Start:    time.Now(),
 	}
 	ctx = r.callBefore(ctx, info)
-	defer func() { info.End = time.Now(); r.callAfter(ctx, info) }()
+	defer func() {
+		if row != nil {
+			info.Err = row.Err()
+		}
+		info.End = time.Now()
+		r.callAfter(ctx, info)
+	}()
 
 	if r.tx != nil {
 		return r.tx.QueryRowContext(ctx, query, args...)
@@ -133,11 +139,11 @@ func (r *rdbms) PrepareContext(ctx context.Context, query string) (*sql.Stmt, er
 	defer func() { info.End = time.Now(); r.callAfter(ctx, info) }()
 
 	// If you need tx-scoped prepared statements, uncomment:
-	// if r.tx != nil {
-	// 	st, err := r.tx.PrepareContext(ctx, query)
-	// 	info.Err = err
-	// 	return st, err
-	// }
+	if r.tx != nil {
+		st, err := r.tx.PrepareContext(ctx, query)
+		info.Err = err
+		return st, err
+	}
 	st, err := r.db.PrepareContext(ctx, query)
 	info.Err = err
 	return st, err
@@ -173,6 +179,10 @@ func (r *rdbms) DoTxContext(ctx context.Context, opt *sql.TxOptions, fn func(ctx
 	ctxBegin := r.callBefore(ctx, beginHook)
 
 	tx, err := r.db.BeginTx(ctxBegin, opt)
+	if err == nil {
+		// Release the transaction even if a hook panics before normal cleanup.
+		defer func() { _ = tx.Rollback() }()
+	}
 	beginHook.Err, beginHook.End = err, time.Now()
 	r.callAfter(ctxBegin, beginHook)
 
@@ -223,9 +233,15 @@ func (r *rdbms) DoTxContext(ctx context.Context, opt *sql.TxOptions, fn func(ctx
 	return fn(ctx, child)
 }
 
-// Close releases all cached statements across all shards and close db.
+// Close closes the database and drains queued hook events.
 func (c *rdbms) Close() error {
-	return c.db.Close()
+	err := c.db.Close()
+	for _, hook := range c.hooks {
+		if hook, ok := hook.(*asyncHook); ok {
+			hook.queue.Close()
+		}
+	}
+	return err
 }
 
 func (c *rdbms) Ping(ctx context.Context) error {

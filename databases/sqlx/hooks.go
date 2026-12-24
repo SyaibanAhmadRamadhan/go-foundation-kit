@@ -35,8 +35,8 @@ type HookInfo struct {
 	InTx     bool      // True if the operation is executed inside a transaction
 	Prepared bool      // True if executed using a prepared statement or cache
 	CacheHit *bool     // Optional: true if the prepared statement was retrieved from cache, false if newly prepared
-	Start    time.Time // Start time of the operation (set in Before hook)
-	End      time.Time // End time of the operation (set in After hook)
+	Start    time.Time // Set by the wrapper before Before runs.
+	End      time.Time // Set by the wrapper before After runs.
 	Err      error     // Any error returned from the operation
 	Rows     *int64    // Optional: number of rows affected (Exec) or returned (Query)
 }
@@ -59,6 +59,25 @@ type DBHook interface {
 	After(ctx context.Context, info *HookInfo)
 }
 
+// BaseHook is a DBHook with optional callbacks. Its zero value does nothing.
+type BaseHook struct {
+	BeforeFunc func(context.Context, *HookInfo) context.Context
+	AfterFunc  func(context.Context, *HookInfo)
+}
+
+func (h BaseHook) Before(ctx context.Context, info *HookInfo) context.Context {
+	if h.BeforeFunc != nil {
+		return h.BeforeFunc(ctx, info)
+	}
+	return ctx
+}
+
+func (h BaseHook) After(ctx context.Context, info *HookInfo) {
+	if h.AfterFunc != nil {
+		h.AfterFunc(ctx, info)
+	}
+}
+
 type ObservabilityLogMode string
 
 const (
@@ -78,12 +97,10 @@ type DebugHook struct {
 }
 
 func (h *DebugHook) Before(ctx context.Context, info *HookInfo) context.Context {
-	info.Start = time.Now()
 	return ctx
 }
 
 func (h *DebugHook) After(ctx context.Context, info *HookInfo) {
-	info.End = time.Now()
 	dur := info.End.Sub(info.Start)
 
 	// Base fields for all logs
@@ -114,12 +131,10 @@ type ObservabilityHook struct {
 }
 
 func (h *ObservabilityHook) Before(ctx context.Context, info *HookInfo) context.Context {
-	info.Start = time.Now()
 	return ctx
 }
 
 func (h *ObservabilityHook) After(ctx context.Context, info *HookInfo) {
-	info.End = time.Now()
 	dur := info.End.Sub(info.Start)
 	isSlow := dur >= h.slowThreshold()
 	hasErr := info.Err != nil
