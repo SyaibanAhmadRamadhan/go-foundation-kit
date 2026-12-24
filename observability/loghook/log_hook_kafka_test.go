@@ -1,11 +1,13 @@
 package loghook
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"net"
 	"os"
+	"strconv"
 	"testing"
 	"time"
 
@@ -13,6 +15,41 @@ import (
 	"github.com/segmentio/kafka-go/protocol/metadata"
 	"github.com/segmentio/kafka-go/protocol/produce"
 )
+
+func TestKafkaHookFallsBackWhenProduceFails(t *testing.T) {
+	for _, async := range []bool{false, true} {
+		t.Run("async="+strconv.FormatBool(async), func(t *testing.T) {
+			var fallback bytes.Buffer
+			hook, err := NewKafkaHook(KafkaHookConfig{
+				Writer: &kafka.Writer{
+					Addr:         kafka.TCP("unused:9092"),
+					Topic:        "logs",
+					Async:        async,
+					BatchSize:    1,
+					MaxAttempts:  1,
+					RequiredAcks: kafka.RequireOne,
+					Transport:    kafkaLogTestTransport{produceErr: errors.New("broker unavailable")},
+				},
+				OnlySink:       true,
+				FallbackWriter: &fallback,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer hook.Close()
+			line := `{"message": "preserve original JSON", "level":"warn"}` + "\n"
+			if _, err := hook.Write([]byte(line)); err != nil {
+				t.Fatal(err)
+			}
+			if err := hook.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if got := fallback.String(); got != line {
+				t.Errorf("fallback = %q, want %q", got, line)
+			}
+		})
+	}
+}
 
 func TestKafkaHookConfigDefaults(t *testing.T) {
 	hook, err := NewKafkaHook(KafkaHookConfig{Writer: &kafka.Writer{}})
@@ -97,9 +134,9 @@ func TestKafkaHookBatchesAndDrainsOnClose(t *testing.T) {
 	}
 }
 
-type kafkaLogTestTransport struct{}
+type kafkaLogTestTransport struct{ produceErr error }
 
-func (kafkaLogTestTransport) RoundTrip(_ context.Context, _ net.Addr, req kafka.Request) (kafka.Response, error) {
+func (transport kafkaLogTestTransport) RoundTrip(_ context.Context, _ net.Addr, req kafka.Request) (kafka.Response, error) {
 	switch req.(type) {
 	case *metadata.Request:
 		return &metadata.Response{Topics: []metadata.ResponseTopic{{
@@ -107,6 +144,9 @@ func (kafkaLogTestTransport) RoundTrip(_ context.Context, _ net.Addr, req kafka.
 			Partitions: []metadata.ResponsePartition{{}},
 		}}}, nil
 	case *produce.Request:
+		if transport.produceErr != nil {
+			return nil, transport.produceErr
+		}
 		return &produce.Response{Topics: []produce.ResponseTopic{{
 			Partitions: []produce.ResponsePartition{{}},
 		}}}, nil

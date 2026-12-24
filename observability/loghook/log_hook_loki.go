@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"log/slog"
 	"net/http"
 	"os"
 	"slices"
@@ -14,6 +13,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/SyaibanAhmadRamadhan/go-foundation-kit/internal/locallog"
 )
 
 // LokiPayload represents the payload structure required by Loki's push API.
@@ -37,7 +38,9 @@ type LokiHookConfig struct {
 	ServiceName       string // Name of the service
 	ServiceInstanceID string // Unique instance ID (e.g., pod name)
 	ServiceVersion    string // Deprecated: include version in the log and select it with StreamLabel if needed.
-	OnlySink          bool   // If true, application logs are sent only to Loki.
+	OnlySink          bool   // If true, don't mirror logs to stdout.
+	// FallbackWriter receives logs that couldn't be delivered. Defaults to stderr.
+	FallbackWriter io.Writer
 	// StreamLabel selects log fields to promote to stream labels. Nil adds no labels from log fields.
 	StreamLabel []string
 
@@ -56,6 +59,7 @@ type lokiHook struct {
 	serviceName       string
 	serviceInstanceID string
 	onlySink          bool
+	fallback          *fallbackOutput
 
 	mu      sync.RWMutex
 	done    chan struct{}
@@ -85,6 +89,7 @@ func NewLokiHook(ctx context.Context, cfg LokiHookConfig) (*lokiHook, func()) {
 		serviceName:       cfg.ServiceName,
 		serviceInstanceID: cfg.ServiceInstanceID,
 		onlySink:          cfg.OnlySink,
+		fallback:          newFallbackOutput(cfg.FallbackWriter),
 
 		done:    make(chan struct{}),
 		mu:      sync.RWMutex{},
@@ -96,11 +101,9 @@ func NewLokiHook(ctx context.Context, cfg LokiHookConfig) (*lokiHook, func()) {
 	go hook.run(ctx, slices.Clone(cfg.StreamLabel), cfg.FlushInterval, cfg.BatchSize)
 
 	return hook, func() {
-		slog.Info("shutting down loki hook...",
-			slog.String("env", hook.env),
-			slog.String("service", hook.serviceName),
-			slog.String("namespace", hook.serviceNamespace),
-		)
+		local := locallog.New()
+		local.Info().Str("env", hook.env).Str("service_name", hook.serviceName).
+			Str("service_namespace", hook.serviceNamespace).Msg("shutting down Loki hook")
 		hook.mu.Lock()
 		if !hook.closed {
 			hook.closed = true
@@ -121,8 +124,10 @@ func (w *lokiHook) Write(data []byte) (n int, err error) {
 		return 0, os.ErrClosed
 	}
 
+	queued := false
 	select {
 	case w.lines <- line:
+		queued = true
 	default:
 		w.dropped.Add(1)
 	}
@@ -131,6 +136,11 @@ func (w *lokiHook) Write(data []byte) (n int, err error) {
 	if !w.onlySink {
 		// Write directly to stdout so the log cannot be routed back into this hook.
 		fmt.Fprintln(os.Stdout, line)
+	}
+	if !queued {
+		if err := w.fallback.writeLine(line); err != nil {
+			return 0, err
+		}
 	}
 	return len(data), nil
 }
@@ -162,12 +172,8 @@ func (w *lokiHook) run(ctx context.Context, streamLabels []string, flushInterval
 
 			var payload map[string]any
 			if err := json.Unmarshal([]byte(line), &payload); err != nil {
-				slog.Error("LokiLogWriter: failed to parse log JSON",
-					slog.String("service", w.serviceName),
-					slog.String("env", w.env),
-					slog.Any("error", err),
-					slog.String("raw", line),
-				)
+				fmt.Fprintf(os.Stderr, "Loki log hook (%s): invalid log JSON: %v\n", w.serviceName, err)
+				_ = w.fallback.writeLine(line)
 				continue
 			}
 			labels := w.labelsFor(payload, streamLabels)
@@ -214,65 +220,52 @@ func (w *lokiHook) labelsFor(payload map[string]any, streamLabels []string) map[
 	return labels
 }
 
-// flush sends the current batch to Loki using HTTP POST with Basic Auth.
 func (w *lokiHook) flush(ctx context.Context, streams []LokiStream) {
 	if dropped := w.dropped.Swap(0); dropped > 0 {
-		fmt.Fprintf(os.Stderr, "Loki queue full, dropped %d log entries\n", dropped)
+		fmt.Fprintf(os.Stderr, "Loki queue full, skipped remote delivery for %d log entries\n", dropped)
 	}
 	if len(streams) == 0 {
 		return
 	}
 
-	bodyReqStruct := LokiPayload{
-		Streams: streams,
+	if err := w.push(ctx, streams); err != nil {
+		fmt.Fprintf(os.Stderr, "Loki log hook (%s): failed to send batch: %v\n", w.serviceName, err)
+		for _, stream := range streams {
+			for _, entry := range stream.Values {
+				_ = w.fallback.writeLine(entry[1])
+			}
+		}
 	}
+}
 
-	body, err := json.Marshal(bodyReqStruct)
+func (w *lokiHook) push(ctx context.Context, streams []LokiStream) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	body, err := json.Marshal(LokiPayload{Streams: streams})
 	if err != nil {
-		slog.Error("LokiLogWriter: failed to marshal body loki JSON",
-			slog.String("service", w.serviceName),
-			slog.String("env", w.env),
-			slog.Any("error", err),
-			slog.Any("raw", bodyReqStruct),
-		)
-		return
+		return fmt.Errorf("encode payload: %w", err)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, w.endpoint, bytes.NewReader(body))
 	if err != nil {
-		slog.Error("LokiLogWriter: failed to create new http request loki",
-			slog.String("service", w.serviceName),
-			slog.String("env", w.env),
-			slog.Any("error", err),
-			slog.String("raw", string(body)),
-		)
-		return
+		return fmt.Errorf("create request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.SetBasicAuth(w.username, w.password)
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		slog.Error("LokiLogWriter: failed to send http request loki",
-			slog.String("service", w.serviceName),
-			slog.String("env", w.env),
-			slog.Any("error", err),
-			slog.String("raw", string(body)),
-		)
-		return
+		return err
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode > 299 {
-		bytes, err := io.ReadAll(resp.Body)
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		detail, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		if err != nil {
-			slog.Error("LokiLogWriter: failed to read response body",
-				slog.String("service", w.serviceName),
-				slog.String("env", w.env),
-				slog.Any("error", err),
-			)
-			return
+			return fmt.Errorf("HTTP %d: read response: %w", resp.StatusCode, err)
 		}
-		fmt.Println(string(bytes))
+		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, bytes.TrimSpace(detail))
 	}
+	return nil
 }

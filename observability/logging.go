@@ -3,10 +3,10 @@ package observability
 import (
 	"context"
 	"io"
-	"log/slog"
 	"os"
 	"strings"
 
+	"github.com/SyaibanAhmadRamadhan/go-foundation-kit/internal/locallog"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 	"go.opentelemetry.io/otel/trace"
@@ -15,20 +15,23 @@ import (
 // LogConfig contains configuration options for setting up structured logging.
 type LogConfig struct {
 	ZerologHook   io.Writer // Optional log sink (e.g., Kafka writer). If nil, logs won't be sent to external sinks.
-	SlogHook      io.Writer // Optional log sink (e.g., Kafka writer). If nil, logs won't be sent to external sinks.
-	Mode          string    // Output format: "text" or "json" for slog.
 	Level         string    // Log level: "info", "debug", "warn", "error", etc.
 	Env           string    // Environment name: "production", "staging", "development", etc.
 	ServiceName   string    // The name of the service emitting the logs.
 	ZerologStdOut bool
 }
 
-// NewLog initializes slog and zerolog based on the provided configuration.
-// - If cfg.Hook is nil, logs will only be printed to stdout.
-// - slog is used for local logs; zerolog is used for structured logs (e.g., Kafka).
+// NewLog configures zerolog. With no sink or explicit stdout output, logs go to stderr.
 func NewLog(cfg LogConfig) {
-	buildSlog(cfg)
 	buildZerolog(cfg)
+	local := LocalLogger()
+	local.Info().Str("env", cfg.Env).Str("service_name", cfg.ServiceName).
+		Str("log_level", cfg.Level).Msg("logging initialized")
+}
+
+// LocalLogger writes directly to stderr for startup, shutdown, and sink diagnostics.
+func LocalLogger() zerolog.Logger {
+	return locallog.New()
 }
 
 func buildZerolog(cfg LogConfig) {
@@ -40,59 +43,16 @@ func buildZerolog(cfg LogConfig) {
 		hooks = append(hooks, cfg.ZerologHook)
 	}
 
+	var output io.Writer = os.Stderr
 	if len(hooks) > 0 {
-		mw := zerolog.MultiLevelWriter(hooks...)
-		zerolog.TimeFieldFormat = zerolog.TimeFormatUnix
-		zerologLevel := parseZerologLevel(cfg.Level)
-
-		zlogger := zerolog.New(mw).Level(zerologLevel).With().
-			Timestamp().
-			Str("env", cfg.Env).
-			Str("service_name", cfg.ServiceName).
-			Logger()
-
-		log.Logger = zlogger
+		output = zerolog.MultiLevelWriter(hooks...)
 	}
-}
-
-// buildSlog returns a slog.Handler configured with the specified mode and log level.
-func buildSlog(cfg LogConfig) {
-	slogLevel := parseSlogLevel(cfg.Level)
-
-	if cfg.SlogHook == nil {
-		cfg.SlogHook = os.Stdout
-	}
-	opts := &slog.HandlerOptions{Level: slogLevel}
-	var slogHandler slog.Handler
-	switch strings.ToLower(cfg.Mode) {
-	case "json":
-		slogHandler = slog.NewJSONHandler(cfg.SlogHook, opts)
-	default:
-		slogHandler = slog.NewTextHandler(cfg.SlogHook, opts)
-	}
-
-	slog.SetDefault(slog.New(slogHandler))
-	slog.Info("slog initialized",
-		slog.String("env", cfg.Env),
-		slog.String("service", cfg.ServiceName),
-		slog.String("mode", cfg.Mode),
-		slog.String("level", cfg.Level),
-	)
-}
-
-// parseSlogLevel converts a string log level into a slog.Level.
-// Defaults to slog.LevelInfo if level is unrecognized.
-func parseSlogLevel(level string) slog.Level {
-	switch strings.ToLower(level) {
-	case "debug":
-		return slog.LevelDebug
-	case "warn":
-		return slog.LevelWarn
-	case "error":
-		return slog.LevelError
-	default:
-		return slog.LevelInfo
-	}
+	zerolog.TimeFieldFormat = zerolog.TimeFormatUnix
+	log.Logger = zerolog.New(output).Level(parseZerologLevel(cfg.Level)).With().
+		Timestamp().
+		Str("env", cfg.Env).
+		Str("service_name", cfg.ServiceName).
+		Logger()
 }
 
 // parseZerologLevel converts a string log level into a zerolog.Level.
@@ -149,13 +109,6 @@ func LogEvent(ctx context.Context, level zerolog.Level) *zerolog.Event {
 	default:
 		return log.Info().Str("trace_id", traceID).Str("span_id", spanID).Str("request_id", requestID)
 	}
-}
-
-// Start returns a log event enriched with context IDs.
-//
-// Deprecated: use LogEvent instead.
-func Start(ctx context.Context, level zerolog.Level) *zerolog.Event {
-	return LogEvent(ctx, level)
 }
 
 type requestID string

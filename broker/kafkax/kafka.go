@@ -4,9 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"time"
 
+	"github.com/SyaibanAhmadRamadhan/go-foundation-kit/internal/locallog"
 	"github.com/segmentio/kafka-go"
 )
 
@@ -59,15 +59,16 @@ func New(opts ...Options) (*broker, error) {
 // Close closes the Kafka writer and all registered readers.
 // Returns an error if any close operation fails.
 func (b *broker) Close() error {
+	logger := locallog.New()
 	var closeErrs []error
 
 	if len(b.writers) <= 0 {
 		for _, writer := range b.writers {
 			if err := writer.Close(); err != nil {
-				slog.Error("failed to close kafka writer", slog.Any("error", err))
+				logger.Error().Err(err).Msg("failed to close kafka writer")
 				closeErrs = append(closeErrs, fmt.Errorf("writer: %w", err))
 			} else {
-				slog.Info("kafka writer closed successfully")
+				logger.Info().Msg("kafka writer closed successfully")
 			}
 		}
 	}
@@ -77,19 +78,19 @@ func (b *broker) Close() error {
 			continue
 		}
 		if err := reader.Close(); err != nil {
-			slog.Error("failed to close kafka reader", slog.Int("index", i), slog.Any("error", err))
+			logger.Error().Int("index", i).Err(err).Msg("failed to close kafka reader")
 			closeErrs = append(closeErrs, fmt.Errorf("reader[%d]: %w", i, err))
 		} else {
-			slog.Info("kafka reader closed successfully", slog.Int("index", i))
+			logger.Info().Int("index", i).Msg("kafka reader closed successfully")
 		}
 	}
 
 	if len(closeErrs) > 0 {
-		slog.Warn("broker close completed with errors", slog.Int("error_count", len(closeErrs)))
+		logger.Warn().Int("error_count", len(closeErrs)).Msg("broker close completed with errors")
 		return fmt.Errorf("multiple close errors: %v", closeErrs)
 	}
 
-	slog.Info("broker closed cleanly without errors")
+	logger.Info().Msg("broker closed cleanly without errors")
 	return nil
 }
 

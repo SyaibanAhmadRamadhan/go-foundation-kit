@@ -4,7 +4,6 @@ package sqlx
 import (
 	"context"
 	"fmt"
-	"log/slog"
 	"time"
 
 	"github.com/SyaibanAhmadRamadhan/go-foundation-kit/observability"
@@ -101,27 +100,20 @@ func (h *DebugHook) Before(ctx context.Context, info *HookInfo) context.Context 
 }
 
 func (h *DebugHook) After(ctx context.Context, info *HookInfo) {
-	dur := info.End.Sub(info.Start)
-
-	// Base fields for all logs
-	attrs := []slog.Attr{
-		slog.String("op", string(info.Op)),
-		slog.Bool("in_tx", info.InTx),
-		slog.Bool("prepared", info.Prepared),
-		slog.Any("cache_hit", boolPtrVal(info.CacheHit)),
-		slog.Duration("duration", dur),
-		slog.Any("err", truncateError(info.Err, defaultLogFieldMaxSize)),
-		slog.Any("rows", rowsPtrVal(info.Rows)),
-		slog.String("sql", truncateString(info.SQL, defaultLogFieldMaxSize)),
-	}
-
-	// Optionally add args
+	logger := observability.LocalLogger()
+	event := logger.Info().Ctx(ctx).
+		Str("op", string(info.Op)).
+		Bool("in_tx", info.InTx).
+		Bool("prepared", info.Prepared).
+		Interface("cache_hit", boolPtrVal(info.CacheHit)).
+		Dur("duration", info.End.Sub(info.Start)).
+		Interface("err", truncateError(info.Err, defaultLogFieldMaxSize)).
+		Interface("rows", rowsPtrVal(info.Rows)).
+		Str("sql", truncateString(info.SQL, defaultLogFieldMaxSize))
 	if h.WithArgs {
-		attrs = append(attrs, slog.Any("args", truncateArgs(info.Args, defaultLogFieldMaxSize)))
+		event.Interface("args", truncateArgs(info.Args, defaultLogFieldMaxSize))
 	}
-
-	// Log as info
-	slog.LogAttrs(ctx, slog.LevelInfo, "[SQL]", attrs...)
+	event.Msg("[SQL]")
 }
 
 type ObservabilityHook struct {

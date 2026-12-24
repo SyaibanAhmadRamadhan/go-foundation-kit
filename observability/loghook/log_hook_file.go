@@ -3,9 +3,9 @@ package loghook
 import (
 	"bytes"
 	"fmt"
-	"log/slog"
 	"strings"
 
+	"github.com/SyaibanAhmadRamadhan/go-foundation-kit/internal/locallog"
 	"gopkg.in/natefinch/lumberjack.v2"
 )
 
@@ -38,11 +38,9 @@ func isErrorLogLine(p []byte) bool {
 func (w *rotatingWriter) Close() {
 	w.errorLogFile.Close()
 	w.logFile.Close()
-	slog.Info("close rotating log writer successfully",
-		slog.String("service", w.serviceName),
-		slog.String("namespace", w.serviceNamespace),
-		slog.String("env", w.env),
-	)
+	logger := locallog.New()
+	logger.Info().Str("service", w.serviceName).Str("namespace", w.serviceNamespace).
+		Str("env", w.env).Msg("close rotating log writer successfully")
 }
 
 func NewRotatingWriter(filename string, maxSizeMB, maxBackups, maxAgeDays int, compress bool,

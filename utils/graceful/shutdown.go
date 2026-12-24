@@ -4,13 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"os"
 	"os/signal"
 	"slices"
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/SyaibanAhmadRamadhan/go-foundation-kit/internal/locallog"
 )
 
 // CloseFunc releases a resource and should stop when its context is canceled.
@@ -73,10 +74,11 @@ func (m *manager) register(name string, fn CloseFunc) error {
 func (m *manager) listen(signals <-chan os.Signal) {
 	select {
 	case sig := <-signals:
+		logger := locallog.New()
 		if err := m.shutdown(); err != nil {
-			slog.Error("Graceful shutdown completed with errors", "signal", sig, "error", err)
+			logger.Error().Str("signal", sig.String()).Err(err).Msg("Graceful shutdown completed with errors")
 		} else {
-			slog.Info("Graceful shutdown completed", "signal", sig)
+			logger.Info().Str("signal", sig.String()).Msg("Graceful shutdown completed")
 		}
 	case <-m.done:
 	}

@@ -4,9 +4,9 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
-	"log/slog"
 	"time"
 
+	"github.com/SyaibanAhmadRamadhan/go-foundation-kit/internal/locallog"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
@@ -122,6 +122,7 @@ func (m *metricBuilder) Init(ctx context.Context, serviceName string) (func(), e
 		return nil, fmt.Errorf("otel meter builder initialization failed: %w", m.initErr)
 	}
 
+	logger := locallog.New()
 	var opts []sdkmetric.Option
 	if m.reader != nil {
 		opts = append(opts, sdkmetric.WithReader(m.reader))
@@ -130,7 +131,7 @@ func (m *metricBuilder) Init(ctx context.Context, serviceName string) (func(), e
 			reader := sdkmetric.NewPeriodicReader(m.exporter, m.periodicReaderOpts...)
 			opts = append(opts, sdkmetric.WithReader(reader))
 		} else {
-			slog.Warn("no metric exporter configured; metric will be a no-op")
+			logger.Warn().Msg("no metric exporter configured; metric will be a no-op")
 		}
 	}
 
@@ -158,19 +159,19 @@ func (m *metricBuilder) Init(ctx context.Context, serviceName string) (func(), e
 		ctxShutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 
-		slog.Info("shutting down OpenTelemetry meter provider...")
+		logger.Info().Msg("shutting down OpenTelemetry meter provider...")
 
 		if err := mp.Shutdown(ctxShutdown); err != nil {
-			slog.Error("failed to shutdown meter provider", slog.Any("error", err))
+			logger.Error().Err(err).Msg("failed to shutdown meter provider")
 		} else {
-			slog.Info("meter provider shutdown complete")
+			logger.Info().Msg("meter provider shutdown complete")
 		}
 
 		if m.exporter != nil {
 			if err := m.exporter.Shutdown(ctxShutdown); err != nil {
-				slog.Error("failed to shutdown meter exporter", slog.Any("error", err))
+				logger.Error().Err(err).Msg("failed to shutdown meter exporter")
 			} else {
-				slog.Info("meter exporter shutdown complete")
+				logger.Info().Msg("meter exporter shutdown complete")
 			}
 		}
 	}

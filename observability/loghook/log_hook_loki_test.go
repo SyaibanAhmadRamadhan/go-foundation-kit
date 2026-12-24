@@ -1,6 +1,7 @@
 package loghook
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -8,6 +9,46 @@ import (
 	"testing"
 	"time"
 )
+
+func TestLokiHookFallsBackWhenPushFails(t *testing.T) {
+	var fallback bytes.Buffer
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "Loki unavailable", http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+
+	hook, shutdown := NewLokiHook(t.Context(), LokiHookConfig{
+		Endpoint:       server.URL,
+		OnlySink:       true,
+		FallbackWriter: &fallback,
+	})
+	defer shutdown()
+	line := `{"message": "preserve original JSON", "level":"warn"}` + "\n"
+	if _, err := hook.Write([]byte(line)); err != nil {
+		t.Fatal(err)
+	}
+	shutdown()
+	if got := fallback.String(); got != line {
+		t.Errorf("fallback = %q, want %q", got, line)
+	}
+}
+
+func TestLokiHookFallsBackWhenQueueFull(t *testing.T) {
+	var fallback bytes.Buffer
+	hook := &lokiHook{
+		onlySink: true,
+		lines:    make(chan string, 1),
+		fallback: newFallbackOutput(&fallback),
+	}
+	hook.lines <- `{"message":"queued"}`
+	line := `{"message":"queue overflow"}` + "\n"
+	if _, err := hook.Write([]byte(line)); err != nil {
+		t.Fatal(err)
+	}
+	if got := fallback.String(); got != line {
+		t.Errorf("fallback = %q, want %q", got, line)
+	}
+}
 
 func TestLokiHookDefaultQueueCapacity(t *testing.T) {
 	hook, shutdown := NewLokiHook(t.Context(), LokiHookConfig{})

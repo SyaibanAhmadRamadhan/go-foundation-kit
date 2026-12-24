@@ -4,9 +4,9 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
-	"log/slog"
 	"time"
 
+	"github.com/SyaibanAhmadRamadhan/go-foundation-kit/internal/locallog"
 	"github.com/SyaibanAhmadRamadhan/go-foundation-kit/utils/reflection"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace"
@@ -158,6 +158,7 @@ func (b *traceBuilder) Init(ctx context.Context, serviceName string) (func(), er
 		return nil, fmt.Errorf("otel trace builder initialization failed: %w", b.initErr)
 	}
 
+	logger := locallog.New()
 	var opts []sdktrace.TracerProviderOption
 
 	// Span processor and exporter
@@ -166,11 +167,11 @@ func (b *traceBuilder) Init(ctx context.Context, serviceName string) (func(), er
 	} else if b.exporter != nil {
 		opts = append(opts, sdktrace.WithSpanProcessor(sdktrace.NewBatchSpanProcessor(b.exporter)))
 	} else {
-		slog.Warn("no span processor or exporter configured; tracing will be a no-op")
+		logger.Warn().Msg("no span processor or exporter configured; tracing will be a no-op")
 	}
 
 	if b.exporter == nil && b.spanProcessor == nil {
-		slog.Warn("no exporter or span processor; spans will not be exported")
+		logger.Warn().Msg("no exporter or span processor; spans will not be exported")
 	}
 
 	// Resource setup
@@ -207,13 +208,13 @@ func (b *traceBuilder) Init(ctx context.Context, serviceName string) (func(), er
 	// Set global TracerProvider if configured
 	if b.setGlobalTp {
 		otel.SetTracerProvider(tp)
-		slog.Info("OpenTelemetry tracer provider registered as global", slog.String("service", serviceName))
+		logger.Info().Str("service", serviceName).Msg("OpenTelemetry tracer provider registered as global")
 		if b.propagator != nil {
 			otel.SetTextMapPropagator(b.propagator)
-			slog.Info("OpenTelemetry propagator registered as global")
+			logger.Info().Msg("OpenTelemetry propagator registered as global")
 		} else {
 			otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{}))
-			slog.Info("OpenTelemetry default propagator registered as global")
+			logger.Info().Msg("OpenTelemetry default propagator registered as global")
 		}
 	}
 
@@ -222,19 +223,19 @@ func (b *traceBuilder) Init(ctx context.Context, serviceName string) (func(), er
 		ctxShutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 
-		slog.Info("shutting down OpenTelemetry tracer provider...")
+		logger.Info().Msg("shutting down OpenTelemetry tracer provider...")
 
 		if err := tp.Shutdown(ctxShutdown); err != nil {
-			slog.Error("failed to shutdown tracer provider", slog.Any("error", err))
+			logger.Error().Err(err).Msg("failed to shutdown tracer provider")
 		} else {
-			slog.Info("tracer provider shutdown complete")
+			logger.Info().Msg("tracer provider shutdown complete")
 		}
 
 		if b.exporter != nil {
 			if err := b.exporter.Shutdown(ctxShutdown); err != nil {
-				slog.Error("failed to shutdown trace exporter", slog.Any("error", err))
+				logger.Error().Err(err).Msg("failed to shutdown trace exporter")
 			} else {
-				slog.Info("trace exporter shutdown complete")
+				logger.Info().Msg("trace exporter shutdown complete")
 			}
 		}
 	}
