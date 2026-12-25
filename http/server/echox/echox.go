@@ -24,17 +24,29 @@ type HealthCheckItem struct {
 	Check HealthCheckFunc
 }
 
+// BodyLogOptions controls JSON body capture for one route.
+type BodyLogOptions struct {
+	Request  bool
+	Response bool
+	MaxBytes int // Capture limit per body; defaults to 4 KiB when non-positive.
+}
+
 // Config holds the configuration for creating a new Echox instance.
 type Config struct {
-	// BlacklistRouteLogResponse contains routes that should not log response body
-	// format: "METHOD:PATH"
+	// BlacklistRouteLogResponse disables response capture even for opted-in routes.
+	// Format: "METHOD:PATH".
 	BlacklistRouteLogResponse map[string]struct{}
-	// SensitiveFields contains field names that should be redacted from logs
-	// format: "METHOD:PATH"
+	// SensitiveFields contains case-insensitive JSON field names to redact from body logs.
 	SensitiveFields map[string]struct{}
-	// SkipLoggingPaths contains paths that should not be logged
-	// format: "METHOD:PATH"
+	// SkipLoggingPaths disables access logging without disabling request IDs.
+	// Format: "METHOD:PATH".
 	SkipLoggingPaths map[string]struct{}
+	// BodyLoggingPaths overrides body capture for a method and route template,
+	// e.g. "POST:/orders/:id". A zero option disables capture for that route.
+	BodyLoggingPaths map[string]BodyLogOptions
+	// FallbackBodyLogging enables JSON body capture for routes without an explicit
+	// rule. It is disabled by default.
+	FallbackBodyLogging bool
 	// ServiceName is the application name for OpenTelemetry tracing
 	ServiceName string
 	// CorsConfig is the CORS configuration for the Echo server
@@ -96,7 +108,8 @@ func New(conf Config) *Echox {
 		e.Use(echootel.NewMiddleware(conf.ServiceName))
 	}
 
-	e.Use(log(conf.BlacklistRouteLogResponse, conf.SensitiveFields, conf.SkipLoggingPaths))
+	e.Use(requestID)
+	e.Use(accessLog(conf))
 	e.Use(emiddleware.Recover())
 	e.Use(emiddleware.CORSWithConfig(conf.CorsConfig))
 
