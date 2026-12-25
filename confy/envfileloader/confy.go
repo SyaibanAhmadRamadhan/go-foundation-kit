@@ -1,7 +1,6 @@
 package envfileloader
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -12,9 +11,8 @@ import (
 	"github.com/SyaibanAhmadRamadhan/go-foundation-kit/confy"
 	"github.com/SyaibanAhmadRamadhan/go-foundation-kit/confy/parser"
 	"github.com/SyaibanAhmadRamadhan/go-foundation-kit/confy/provider"
-	"github.com/SyaibanAhmadRamadhan/go-foundation-kit/observability"
 	"github.com/knadh/koanf/v2"
-	"github.com/rs/zerolog"
+	"github.com/rs/zerolog/log"
 )
 
 // Loader is the main config loader.
@@ -128,7 +126,7 @@ func (l *Loader[T]) watch(onChange func(*T, error)) error {
 
 	return l.fileProvider.Watch(func(_ any, werr error) {
 		if werr != nil {
-			observability.LogEvent(context.Background(), zerolog.ErrorLevel).
+			log.Error().
 				Err(werr).Msgf("failed watcher file: %s", l.filepath)
 			if onChange != nil && (l.k.Bool(l.opt.callbackOnChangeWhenOnKeyTrue) || l.opt.callbackOnChangeWhenOnKeyTrue == "") {
 				onChange(nil, fmt.Errorf("watch error: %w", werr))
@@ -137,7 +135,7 @@ func (l *Loader[T]) watch(onChange func(*T, error)) error {
 		}
 
 		if err := l.loadOnce(); err != nil {
-			observability.LogEvent(context.Background(), zerolog.ErrorLevel).
+			log.Error().
 				Err(err).Msgf("failed load file: %s", l.filepath)
 			if onChange != nil && (l.k.Bool(l.opt.callbackOnChangeWhenOnKeyTrue) || l.opt.callbackOnChangeWhenOnKeyTrue == "") {
 				onChange(nil, err)

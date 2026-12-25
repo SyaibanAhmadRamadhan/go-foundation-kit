@@ -13,9 +13,12 @@ import (
 
 func TestRecorderLog(t *testing.T) {
 	var output bytes.Buffer
-	original := log.Logger
-	log.Logger = zerolog.New(&output).Level(zerolog.InfoLevel)
-	defer func() { log.Logger = original }()
+	originalLogger, originalTimeFormat := log.Logger, zerolog.TimeFieldFormat
+	defer func() {
+		log.Logger, zerolog.TimeFieldFormat = originalLogger, originalTimeFormat
+	}()
+	observability.NewLog(observability.LogConfig{Writer: &output, Level: "info"})
+	output.Reset()
 
 	r := Start()
 	r.durations = map[string]time.Duration{"query": 1250 * time.Microsecond}

@@ -1,4 +1,4 @@
-package loghook
+package logwriter
 
 import (
 	"bytes"
@@ -15,9 +15,9 @@ import (
 	"github.com/segmentio/kafka-go"
 )
 
-// KafkaHookConfig configures the writer and metadata for Kafka logs.
-type KafkaHookConfig struct {
-	Writer            *kafka.Writer // Kafka writer configured with the log topic; the hook takes ownership.
+// KafkaWriterConfig configures the producer and metadata for Kafka logs.
+type KafkaWriterConfig struct {
+	Writer            *kafka.Writer // Kafka producer configured with the log topic; owned by KafkaWriter.
 	Env               string        // Current environment (e.g., "production", "staging", "development").
 	ServiceNamespace  string        // Optional namespace for service name.
 	ServiceName       string        // Name of the service generating logs.
@@ -32,10 +32,10 @@ type KafkaHookConfig struct {
 	FlushInterval time.Duration // Flush interval; defaults to 3 seconds when non-positive.
 }
 
-// KafkaHook queues log entries for delivery to Kafka. Create it with NewKafkaHook
-// and call Close to flush the queue and close the Kafka writer.
-type KafkaHook struct {
-	config    KafkaHookConfig
+// KafkaWriter queues log entries for delivery to Kafka. Create it with
+// NewKafkaWriter and call Close to flush the queue and close the producer.
+type KafkaWriter struct {
+	config    KafkaWriterConfig
 	mu        sync.Mutex
 	lines     chan string
 	done      chan struct{}
@@ -52,10 +52,10 @@ const (
 	defaultKafkaFlushInterval = 3 * time.Second
 )
 
-// NewKafkaHook starts the background sender. Pass a writer that has not been used yet.
-func NewKafkaHook(cfg KafkaHookConfig) (*KafkaHook, error) {
+// NewKafkaWriter starts the background sender. Pass a producer that has not been used yet.
+func NewKafkaWriter(cfg KafkaWriterConfig) (*KafkaWriter, error) {
 	if cfg.Writer == nil {
-		return nil, errors.New("Kafka log hook requires a writer")
+		return nil, errors.New("Kafka log writer requires a producer")
 	}
 	if cfg.QueueCapacity <= 0 {
 		cfg.QueueCapacity = defaultKafkaQueueCapacity
@@ -66,7 +66,7 @@ func NewKafkaHook(cfg KafkaHookConfig) (*KafkaHook, error) {
 	if cfg.FlushInterval <= 0 {
 		cfg.FlushInterval = defaultKafkaFlushInterval
 	}
-	hook := &KafkaHook{
+	writer := &KafkaWriter{
 		config:   cfg,
 		lines:    make(chan string, cfg.QueueCapacity),
 		done:     make(chan struct{}),
@@ -75,7 +75,7 @@ func NewKafkaHook(cfg KafkaHookConfig) (*KafkaHook, error) {
 	if completion := cfg.Writer.Completion; cfg.Writer.Async || completion != nil {
 		cfg.Writer.Completion = func(messages []kafka.Message, err error) {
 			if cfg.Writer.Async && err != nil {
-				hook.fallbackBatch(messages, err)
+				writer.fallbackBatch(messages, err)
 			}
 			if completion != nil {
 				for i := range messages {
@@ -87,19 +87,19 @@ func NewKafkaHook(cfg KafkaHookConfig) (*KafkaHook, error) {
 			}
 		}
 	}
-	go hook.run()
-	return hook, nil
+	go writer.run()
+	return writer, nil
 }
 
 // Write queues a JSON log entry and optionally prints it to stdout.
 // If the queue is full or closed, it writes the entry to the fallback instead.
-func (w *KafkaHook) Write(p []byte) (int, error) {
+func (w *KafkaWriter) Write(p []byte) (int, error) {
 	line := string(bytes.TrimSuffix(p, []byte("\n")))
 
 	w.mu.Lock()
 	if w.lines == nil {
 		w.mu.Unlock()
-		return 0, errors.New("Kafka log hook must be initialized with NewKafkaHook")
+		return 0, errors.New("Kafka log writer must be initialized with NewKafkaWriter")
 	}
 	if w.closed {
 		w.mu.Unlock()
@@ -129,7 +129,7 @@ func (w *KafkaHook) Write(p []byte) (int, error) {
 }
 
 // Close stops accepting entries, drains the queue, and closes the Kafka writer.
-func (w *KafkaHook) Close() error {
+func (w *KafkaWriter) Close() error {
 	w.closeOnce.Do(func() {
 		w.mu.Lock()
 		w.closed = true
@@ -146,7 +146,7 @@ func (w *KafkaHook) Close() error {
 	return w.closeErr
 }
 
-func (w *KafkaHook) run() {
+func (w *KafkaWriter) run() {
 	defer close(w.done)
 	ticker := time.NewTicker(w.config.FlushInterval)
 	defer ticker.Stop()
@@ -166,7 +166,7 @@ func (w *KafkaHook) run() {
 			}
 			message, err := w.messageFor(line)
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "Kafka log hook (%s): failed to encode log: %v\n", w.config.ServiceName, err)
+				fmt.Fprintf(os.Stderr, "Kafka log writer (%s): failed to encode log: %v\n", w.config.ServiceName, err)
 				_ = w.fallback.writeLine(line)
 				continue
 			}
@@ -180,9 +180,9 @@ func (w *KafkaHook) run() {
 	}
 }
 
-func (w *KafkaHook) flush(batch []kafka.Message) {
+func (w *KafkaWriter) flush(batch []kafka.Message) {
 	if dropped := w.dropped.Swap(0); dropped > 0 {
-		fmt.Fprintf(os.Stderr, "Kafka log hook (%s): queue full, skipped remote delivery for %d log entries\n", w.config.ServiceName, dropped)
+		fmt.Fprintf(os.Stderr, "Kafka log writer (%s): queue full, skipped remote delivery for %d log entries\n", w.config.ServiceName, dropped)
 	}
 	if len(batch) == 0 {
 		return
@@ -194,8 +194,8 @@ func (w *KafkaHook) flush(batch []kafka.Message) {
 
 type kafkaFallbackLine string
 
-func (w *KafkaHook) fallbackBatch(batch []kafka.Message, err error) {
-	fmt.Fprintf(os.Stderr, "Kafka log hook (%s): failed to send batch: %v\n", w.config.ServiceName, err)
+func (w *KafkaWriter) fallbackBatch(batch []kafka.Message, err error) {
+	fmt.Fprintf(os.Stderr, "Kafka log writer (%s): failed to send batch: %v\n", w.config.ServiceName, err)
 	var writeErrors kafka.WriteErrors
 	hasPerMessageErrors := errors.As(err, &writeErrors) && len(writeErrors) == len(batch)
 	for i, message := range batch {
@@ -208,7 +208,7 @@ func (w *KafkaHook) fallbackBatch(batch []kafka.Message, err error) {
 	}
 }
 
-func (w *KafkaHook) messageFor(line string) (kafka.Message, error) {
+func (w *KafkaWriter) messageFor(line string) (kafka.Message, error) {
 	var payload map[string]any
 	if err := json.Unmarshal([]byte(line), &payload); err != nil {
 		return kafka.Message{}, err

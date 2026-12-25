@@ -1,4 +1,4 @@
-package loghook
+package logwriter
 
 import (
 	"bytes"
@@ -15,11 +15,11 @@ import (
 	"github.com/segmentio/kafka-go/protocol/produce"
 )
 
-func TestKafkaHookFallsBackWhenProduceFails(t *testing.T) {
+func TestKafkaWriterFallsBackWhenProduceFails(t *testing.T) {
 	for _, async := range []bool{false, true} {
 		t.Run("async="+strconv.FormatBool(async), func(t *testing.T) {
 			var fallback bytes.Buffer
-			hook, err := NewKafkaHook(KafkaHookConfig{
+			writer, err := NewKafkaWriter(KafkaWriterConfig{
 				Writer: &kafka.Writer{
 					Addr:         kafka.TCP("unused:9092"),
 					Topic:        "logs",
@@ -35,12 +35,12 @@ func TestKafkaHookFallsBackWhenProduceFails(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer hook.Close()
+			defer writer.Close()
 			line := `{"message": "preserve original JSON", "level":"warn"}` + "\n"
-			if _, err := hook.Write([]byte(line)); err != nil {
+			if _, err := writer.Write([]byte(line)); err != nil {
 				t.Fatal(err)
 			}
-			if err := hook.Close(); err != nil {
+			if err := writer.Close(); err != nil {
 				t.Fatal(err)
 			}
 			if got := fallback.String(); got != line {
@@ -50,25 +50,25 @@ func TestKafkaHookFallsBackWhenProduceFails(t *testing.T) {
 	}
 }
 
-func TestKafkaHookConfigDefaults(t *testing.T) {
-	hook, err := NewKafkaHook(KafkaHookConfig{Writer: &kafka.Writer{}})
+func TestKafkaWriterConfigDefaults(t *testing.T) {
+	writer, err := NewKafkaWriter(KafkaWriterConfig{Writer: &kafka.Writer{}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer hook.Close()
+	defer writer.Close()
 
-	if cap(hook.lines) != 1024 || hook.config.BatchSize != 10 || hook.config.FlushInterval != 3*time.Second {
+	if cap(writer.lines) != 1024 || writer.config.BatchSize != 10 || writer.config.FlushInterval != 3*time.Second {
 		t.Errorf("unexpected defaults: queue=%d batch=%d interval=%v",
-			cap(hook.lines), hook.config.BatchSize, hook.config.FlushInterval)
+			cap(writer.lines), writer.config.BatchSize, writer.config.FlushInterval)
 	}
 }
 
-func TestKafkaHookBatchesAndDrainsOnClose(t *testing.T) {
+func TestKafkaWriterBatchesAndDrainsOnClose(t *testing.T) {
 	const line = `{"level":"info","trace_id":"trace"}`
 	const batchSize = 3
 	var fallback bytes.Buffer
 	delivered := make(chan []kafka.Message, batchSize+1)
-	hook, err := NewKafkaHook(KafkaHookConfig{
+	writer, err := NewKafkaWriter(KafkaWriterConfig{
 		Writer: &kafka.Writer{
 			Addr:         kafka.TCP("unused:9092"),
 			Topic:        "logs",
@@ -96,10 +96,10 @@ func TestKafkaHookBatchesAndDrainsOnClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer hook.Close()
+	defer writer.Close()
 
 	for range batchSize + 1 {
-		if n, err := hook.Write([]byte(line)); n != len(line) || err != nil {
+		if n, err := writer.Write([]byte(line)); n != len(line) || err != nil {
 			t.Fatalf("write returned (%d, %v)", n, err)
 		}
 	}
@@ -113,7 +113,7 @@ func TestKafkaHookBatchesAndDrainsOnClose(t *testing.T) {
 		t.Fatal("full batch was not sent before close")
 	}
 
-	if err := hook.Close(); err != nil {
+	if err := writer.Close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
 	if len(delivered) != 1 {
@@ -130,7 +130,7 @@ func TestKafkaHookBatchesAndDrainsOnClose(t *testing.T) {
 	if headers["job"] != "test/service" || headers["version"] != "1" || headers["trace_id"] != "trace" {
 		t.Errorf("unexpected Kafka headers: %v", headers)
 	}
-	if _, err := hook.Write([]byte(line)); err != nil {
+	if _, err := writer.Write([]byte(line)); err != nil {
 		t.Fatalf("write after close: %v", err)
 	}
 	if got := fallback.String(); got != line+"\n" {

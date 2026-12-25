@@ -6,45 +6,52 @@ import (
 	"os"
 	"strings"
 
+	"github.com/SyaibanAhmadRamadhan/go-foundation-kit/observability/internal/logcontext"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
-	"go.opentelemetry.io/otel/trace"
 )
 
 // LogConfig contains configuration options for setting up structured logging.
 type LogConfig struct {
-	ZerologHook   io.Writer // Optional log sink (e.g., Kafka writer). If nil, logs won't be sent to external sinks.
-	Level         string    // Log level: "info", "debug", "warn", "error", etc.
-	Env           string    // Environment name: "production", "staging", "development", etc.
-	ServiceName   string    // The name of the service emitting the logs.
+	Writer        io.Writer    // Optional destination for serialized log events.
+	Hook          zerolog.Hook // Optional event hook, run before writing.
+	Level         string       // Log level: "info", "debug", "warn", "error", etc.
+	Env           string       // Environment name: "production", "staging", "development", etc.
+	ServiceName   string       // The name of the service emitting the logs.
 	ZerologStdOut bool
 }
 
-// NewLog configures zerolog. With no sink or explicit stdout output, logs go to stderr.
+// NewLog configures zerolog and attaches a hook that extracts IDs from events
+// created with .Ctx(ctx). With no sink or explicit stdout output, logs go to stderr.
 func NewLog(cfg LogConfig) {
 	buildZerolog(cfg)
 	log.Info().Str("log_level", cfg.Level).Msg("logging initialized")
 }
 
 func buildZerolog(cfg LogConfig) {
-	hooks := make([]io.Writer, 0)
+	writers := make([]io.Writer, 0, 2)
 	if cfg.ZerologStdOut {
-		hooks = append(hooks, os.Stdout)
+		writers = append(writers, os.Stdout)
 	}
-	if cfg.ZerologHook != nil {
-		hooks = append(hooks, cfg.ZerologHook)
+	if cfg.Writer != nil {
+		writers = append(writers, cfg.Writer)
 	}
 
 	var output io.Writer = os.Stderr
-	if len(hooks) > 0 {
-		output = zerolog.MultiLevelWriter(hooks...)
+	if len(writers) > 0 {
+		output = zerolog.MultiLevelWriter(writers...)
 	}
 	zerolog.TimeFieldFormat = zerolog.TimeFormatUnix
-	log.Logger = zerolog.New(output).Level(parseZerologLevel(cfg.Level)).With().
+	logger := zerolog.New(output).Level(parseZerologLevel(cfg.Level)).With().
 		Timestamp().
 		Str("env", cfg.Env).
 		Str("service_name", cfg.ServiceName).
 		Logger()
+	logger = logger.Hook(logcontext.Hook{})
+	if cfg.Hook != nil {
+		logger = logger.Hook(cfg.Hook)
+	}
+	log.Logger = logger
 }
 
 // parseZerologLevel converts a string log level into a zerolog.Level.
@@ -64,49 +71,6 @@ func parseZerologLevel(level string) zerolog.Level {
 	}
 }
 
-// LogEvent returns a zerolog event enriched with trace, span, and request IDs from ctx.
-//
-// Example:
-//
-//	observability.LogEvent(ctx, zerolog.InfoLevel).Msg("some message")
-func LogEvent(ctx context.Context, level zerolog.Level) *zerolog.Event {
-	traceID := ""
-	spanID := ""
-	spanContext := trace.SpanContextFromContext(ctx)
-	if spanContext.IsValid() {
-		traceID = spanContext.TraceID().String()
-		spanID = spanContext.SpanID().String()
-	}
-
-	requestID, ok := ctx.Value(reqID).(string)
-	if !ok {
-		requestID = ""
-	}
-
-	switch level {
-	case zerolog.TraceLevel:
-		return log.Trace().Str("trace_id", traceID).Str("span_id", spanID).Str("request_id", requestID)
-	case zerolog.DebugLevel:
-		return log.Debug().Str("trace_id", traceID).Str("span_id", spanID).Str("request_id", requestID)
-	case zerolog.InfoLevel:
-		return log.Info().Str("trace_id", traceID).Str("span_id", spanID).Str("request_id", requestID)
-	case zerolog.WarnLevel:
-		return log.Warn().Str("trace_id", traceID).Str("span_id", spanID).Str("request_id", requestID)
-	case zerolog.ErrorLevel:
-		return log.Error().Str("trace_id", traceID).Str("span_id", spanID).Str("request_id", requestID)
-	case zerolog.FatalLevel:
-		return log.Fatal().Str("trace_id", traceID).Str("span_id", spanID).Str("request_id", requestID)
-	case zerolog.PanicLevel:
-		return log.Panic().Str("trace_id", traceID).Str("span_id", spanID).Str("request_id", requestID)
-	default:
-		return log.Info().Str("trace_id", traceID).Str("span_id", spanID).Str("request_id", requestID)
-	}
-}
-
-type requestID string
-
-const reqID requestID = "request_id"
-
 func SetRequestID(ctx context.Context, id string) context.Context {
-	return context.WithValue(ctx, reqID, id)
+	return logcontext.WithRequestID(ctx, id)
 }

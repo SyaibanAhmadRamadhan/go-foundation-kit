@@ -1,4 +1,4 @@
-package loghook
+package logwriter
 
 import (
 	"bytes"

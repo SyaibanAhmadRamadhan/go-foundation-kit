@@ -5,8 +5,8 @@ import (
 	"maps"
 	"time"
 
-	"github.com/SyaibanAhmadRamadhan/go-foundation-kit/observability"
 	"github.com/rs/zerolog"
+	"github.com/rs/zerolog/log"
 )
 
 // Log writes the recorded phases and counters through the configured logger.
@@ -17,7 +17,18 @@ func (r *Recorder) Log(ctx context.Context, level zerolog.Level, message string,
 		return
 	}
 	total := r.Elapsed()
-	event := observability.LogEvent(ctx, level)
+	var event *zerolog.Event
+	switch level {
+	case zerolog.FatalLevel:
+		event = log.Fatal()
+	case zerolog.PanicLevel:
+		event = log.Panic()
+	case zerolog.TraceLevel, zerolog.DebugLevel, zerolog.InfoLevel, zerolog.WarnLevel, zerolog.ErrorLevel:
+		event = log.WithLevel(level)
+	default:
+		event = log.Info()
+	}
+	event.Ctx(ctx)
 	if !event.Enabled() {
 		return
 	}

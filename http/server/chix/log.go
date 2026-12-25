@@ -8,8 +8,8 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/SyaibanAhmadRamadhan/go-foundation-kit/observability"
 	"github.com/rs/zerolog"
+	zlog "github.com/rs/zerolog/log"
 )
 
 type stackTraceKey uint
@@ -136,7 +136,7 @@ func log(blacklistRouteLogResponse map[string]struct{}, sensitiveFields map[stri
 				level = zerolog.WarnLevel
 			}
 
-			e := observability.LogEvent(r.Context(), level).
+			e := zlog.WithLevel(level).Ctx(r.Context()).
 				Str("method", method).
 				Str("path", path).
 				Int("status_code", status)

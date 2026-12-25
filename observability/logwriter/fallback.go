@@ -1,4 +1,4 @@
-package loghook
+package logwriter
 
 import (
 	"fmt"
@@ -7,7 +7,7 @@ import (
 	"sync"
 )
 
-// fallbackOutput serializes writes from the hook's callers and its worker.
+// fallbackOutput serializes writes from the writer's callers and its worker.
 type fallbackOutput struct {
 	mu     sync.Mutex
 	writer io.Writer
@@ -30,7 +30,7 @@ func (f *fallbackOutput) writeLine(line string) error {
 		err = io.ErrShortWrite
 	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "log hook: failed to write fallback log: %v\n", err)
+		fmt.Fprintf(os.Stderr, "log writer: failed to write fallback log: %v\n", err)
 	}
 	return err
 }

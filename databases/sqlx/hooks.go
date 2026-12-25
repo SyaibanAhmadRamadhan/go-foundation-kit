@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/SyaibanAhmadRamadhan/go-foundation-kit/observability"
 	"github.com/rs/zerolog"
+	"github.com/rs/zerolog/log"
 )
 
 // Op represents the type of database operation being executed.
@@ -100,7 +100,7 @@ func (h *DebugHook) Before(ctx context.Context, info *HookInfo) context.Context 
 }
 
 func (h *DebugHook) After(ctx context.Context, info *HookInfo) {
-	event := observability.LogEvent(ctx, zerolog.InfoLevel).
+	event := log.Info().Ctx(ctx).
 		Str("op", string(info.Op)).
 		Bool("in_tx", info.InTx).
 		Bool("prepared", info.Prepared).
@@ -133,7 +133,7 @@ func (h *ObservabilityHook) After(ctx context.Context, info *HookInfo) {
 		return
 	}
 
-	e := observability.LogEvent(ctx, h.level(isSlow, hasErr)).
+	e := log.WithLevel(h.level(isSlow, hasErr)).Ctx(ctx).
 		Str("op", string(info.Op)).
 		Bool("in_tx", info.InTx).
 		Bool("prepared", info.Prepared).

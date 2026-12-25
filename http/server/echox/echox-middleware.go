@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/labstack/echo/v5"
 	"github.com/rs/zerolog"
+	zlog "github.com/rs/zerolog/log"
 )
 
 type bodyLogWriter struct {
@@ -200,7 +201,7 @@ func log(blacklistRouteLogResponse map[string]struct{}, sensitiveFields map[stri
 				level = zerolog.WarnLevel
 			}
 
-			e := observability.LogEvent(c.Request().Context(), level).
+			e := zlog.WithLevel(level).Ctx(c.Request().Context()).
 				Str("method", method).
 				Str("path", path).
 				Int("status_code", status).

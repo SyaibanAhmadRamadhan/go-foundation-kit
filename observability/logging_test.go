@@ -2,6 +2,7 @@ package observability
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"strings"
 	"testing"
@@ -9,6 +10,35 @@ import (
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 )
+
+func TestNewLogRunsContextAndCustomHooks(t *testing.T) {
+	originalLogger, originalTimeFormat := log.Logger, zerolog.TimeFieldFormat
+	defer func() {
+		log.Logger, zerolog.TimeFieldFormat = originalLogger, originalTimeFormat
+	}()
+
+	var output bytes.Buffer
+	NewLog(LogConfig{
+		Writer:      &output,
+		ServiceName: "reports",
+		Hook: zerolog.HookFunc(func(event *zerolog.Event, _ zerolog.Level, _ string) {
+			event.Bool("custom_hook", true)
+		}),
+	})
+	output.Reset()
+
+	ctx := SetRequestID(t.Context(), "request-1")
+	log.Info().Ctx(ctx).Str("tenant_id", "tenant-1").Int("rows", 42).Msg("report finished")
+
+	var got map[string]any
+	if err := json.Unmarshal(output.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got["tenant_id"] != "tenant-1" || got["rows"] != float64(42) || got["custom_hook"] != true ||
+		got["request_id"] != "request-1" || got["service_name"] != "reports" {
+		t.Errorf("unexpected log fields: %v", got)
+	}
+}
 
 func TestNewLogUsesStderrWithoutSink(t *testing.T) {
 	stderr, err := os.CreateTemp(t.TempDir(), "stderr")
@@ -23,7 +53,7 @@ func TestNewLogUsesStderrWithoutSink(t *testing.T) {
 	}()
 
 	var remote bytes.Buffer
-	NewLog(LogConfig{ZerologHook: &remote})
+	NewLog(LogConfig{Writer: &remote})
 	log.Info().Msg("remote event")
 	NewLog(LogConfig{})
 	log.Info().Msg("no sink event")

@@ -10,9 +10,9 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/SyaibanAhmadRamadhan/go-foundation-kit/observability"
 	"github.com/gin-gonic/gin"
 	"github.com/rs/zerolog"
+	zlog "github.com/rs/zerolog/log"
 )
 
 type bodyLogWriter struct {
@@ -120,7 +120,7 @@ func log(blacklistRouteLogResponse map[string]struct{}, sensitiveFields map[stri
 			level = zerolog.WarnLevel
 		}
 
-		e := observability.LogEvent(c.Request.Context(), level).
+		e := zlog.WithLevel(level).Ctx(c.Request.Context()).
 			Str("method", method).
 			Str("path", path).
 			Int("status_code", status)
